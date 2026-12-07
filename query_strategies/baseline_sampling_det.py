@@ -1,47 +1,6 @@
 import numpy as np
-from torch.utils.data import DataLoader
-from .strategy import Strategy
-import pickle
-from scipy.spatial.distance import cosine
-import sys
-import gc
-from scipy.linalg import det
-from scipy.linalg import pinv as inv
-from copy import copy as copy
-from copy import deepcopy as deepcopy
 import torch
-from torch import nn
-import torchfile
-from torch.autograd import Variable
-import resnet
-import vgg
-import torch.optim as optim
-import pdb
-from torch.nn import functional as F
-import argparse
-import torch.nn as nn
-from collections import OrderedDict
-from scipy import stats
-import time
-import numpy as np
-import scipy.sparse as sp
-from itertools import product
-import sklearn
-import pdb
-from sklearn.base import BaseEstimator, ClusterMixin, TransformerMixin
-from sklearn.metrics.pairwise import euclidean_distances
-from sklearn.metrics.pairwise import pairwise_distances_argmin_min
-from sklearn.utils.extmath import row_norms, squared_norm, stable_cumsum
-from sklearn.utils.sparsefuncs_fast import assign_rows_csr
-from sklearn.utils.sparsefuncs import mean_variance_axis
-from sklearn.utils.validation import _num_samples
-from sklearn.utils import check_array
-from sklearn.utils import gen_batches
-from sklearn.utils import check_random_state
-from sklearn.utils.validation import check_is_fitted
-from sklearn.utils.validation import FLOAT_DTYPES
-from sklearn.metrics.pairwise import rbf_kernel as rbf
-from sklearn.exceptions import ConvergenceWarning
+from .strategy import Strategy
 
 def gram_red(L, L_inv, u_loc):
     n = np.shape(L_inv)[0]
@@ -61,10 +20,11 @@ def gram_aug(L_Y, L_Y_inv, b_u, c_u):
     L_aug_inv = torch.cat((torch.cat([L_Y_inv + g_u @ g_u.t() / d_u, -g_u/d_u], 1), torch.cat((-g_u.T/d_u, 1.0/d_u), 1)), 0)
     return L_aug, L_aug_inv
 
-def sample_k_imp(Phi, k, max_iter, rng=np.random):
+def sample_k_imp(Phi, k, max_iter, rng=np.random, device=None):
     n = np.shape(Phi)[0]
     Ind = rng.choice(range(n), size=k, replace=False)
-    Phi = torch.Tensor(Phi).cuda()
+    device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
+    Phi = torch.as_tensor(Phi, device=device)
     if n == k: return Ind
 
     X = [False] * n

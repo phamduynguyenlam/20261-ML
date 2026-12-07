@@ -19,7 +19,7 @@ from scipy import stats
 import statsmodels.stats.weightstats as wstats
 from matplotlib.ticker import FormatStrFormatter, ScalarFormatter
 
-foi_pat = '\d+(?:\.\d+)?'
+foi_pat = r'\d+(?:\.\d+)?'
 title_size = 33
 label_size = 33
 tick_size = 26
@@ -63,7 +63,7 @@ def parse_file(f, setting, table_dir):
     fh.close()
 
 def parse_philly_dirs(dirs, res_table, ovr_cache):
-    return parse_dirs(dirs, res_table, '/*/*.txt', "_.*_(.*)_(.*)_(\d+)_([^_]*)_", ovr_cache)
+    return parse_dirs(dirs, res_table, '/*/*.txt', r"_.*_(.*)_(.*)_(\d+)_([^_]*)_", ovr_cache)
 
 def parse_dirs(dirs, res_table, subdir, res_file_pat, ovr_cache):
     for dir in dirs:
@@ -498,8 +498,8 @@ See also explanations of command line arguments below.
 '''
 
 if __name__  == '__main__':
-    test_acc_pat = "("+foi_pat+")"+"\s+testing accuracy\s+"+"("+foi_pat+")"
-    run_time_pat = "running time\s+"+"("+foi_pat+")"
+    test_acc_pat = "("+foi_pat+")"+r"\s+testing accuracy\s+"+"("+foi_pat+")"
+    run_time_pat = r"running time\s+"+"("+foi_pat+")"
     test_acc_rgx = re.compile(test_acc_pat, flags=re.M)
     run_time_rgx = re.compile(run_time_pat, flags=re.M)
 

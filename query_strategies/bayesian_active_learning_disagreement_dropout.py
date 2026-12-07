@@ -11,7 +11,7 @@ class BALDDropout(Strategy):
 		idxs_unlabeled = np.arange(self.n_pool)[~self.idxs_lb]
 		probs = self.predict_prob_dropout_split(self.X[idxs_unlabeled], self.Y.numpy()[idxs_unlabeled], self.n_drop)
 		pb = probs.mean(0)
-		entropy1 = (-pb*torch.log(pb)).sum(1)
-		entropy2 = (-probs*torch.log(probs)).sum(2).mean(0)
+		entropy1 = (-pb*torch.log(pb.clamp_min(1e-12))).sum(1)
+		entropy2 = (-probs*torch.log(probs.clamp_min(1e-12))).sum(2).mean(0)
 		U = entropy2 - entropy1
-		return idxs_unlabeled[U.sort()[1][:n]]
+		return idxs_unlabeled[U.sort()[1][:n].cpu().numpy()]

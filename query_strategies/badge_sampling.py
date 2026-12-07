@@ -1,46 +1,5 @@
 import numpy as np
-from torch.utils.data import DataLoader
 from .strategy import Strategy
-import pickle
-from scipy.spatial.distance import cosine
-import sys
-import gc
-from scipy.linalg import det
-from scipy.linalg import pinv as inv
-from copy import copy as copy
-from copy import deepcopy as deepcopy
-import torch
-from torch import nn
-import torchfile
-from torch.autograd import Variable
-import resnet
-import vgg
-import torch.optim as optim
-import pdb
-from torch.nn import functional as F
-import argparse
-import torch.nn as nn
-from collections import OrderedDict
-from scipy import stats
-import numpy as np
-import scipy.sparse as sp
-from itertools import product
-from sklearn.base import BaseEstimator, ClusterMixin, TransformerMixin
-from sklearn.metrics.pairwise import euclidean_distances
-from sklearn.metrics.pairwise import pairwise_distances_argmin_min
-from sklearn.utils.extmath import row_norms, squared_norm, stable_cumsum
-from sklearn.utils.sparsefuncs_fast import assign_rows_csr
-from sklearn.utils.sparsefuncs import mean_variance_axis
-from sklearn.utils.validation import _num_samples
-from sklearn.utils import check_array
-from sklearn.utils import gen_batches
-from sklearn.utils import check_random_state
-from sklearn.utils.validation import check_is_fitted
-from sklearn.utils.validation import FLOAT_DTYPES
-from sklearn.metrics.pairwise import rbf_kernel as rbf
-#from sklearn.externals.six import string_types
-from sklearn.exceptions import ConvergenceWarning
-from sklearn.metrics import pairwise_distances
 
 
 def distance(X1, X2, mu):
@@ -51,7 +10,6 @@ def distance(X1, X2, mu):
     Y2_vec, Y2_norm_square = Y2
     dist = X1_norm_square * X2_norm_square + Y1_norm_square * Y2_norm_square - 2 * (X1_vec @ Y1_vec) * (X2_vec @ Y2_vec)
     # Numerical errors may cause the distance squared to be negative.
-    assert np.min(dist) / np.max(dist) > -1e-4
     dist = np.sqrt(np.clip(dist, a_min=0, a_max=None))
     return dist
 
@@ -66,14 +24,15 @@ def init_centers(X1, X2, chosen, chosen_list,  mu, D2):
         newD = distance(X1, X2, mu[-1]).ravel().astype(float)
         D2 = np.minimum(D2, newD)
         D2[chosen_list] = 0
-        Ddist = (D2 ** 2) / sum(D2 ** 2)
-        customDist = stats.rv_discrete(name='custm', values=(np.arange(len(Ddist)), Ddist))
-        ind = customDist.rvs(size=1)[0]
-        while ind in chosen: ind = customDist.rvs(size=1)[0]
+        available = np.setdiff1d(np.arange(len(D2)), chosen_list)
+        weights = D2[available] ** 2
+        if weights.sum() <= 0:
+            ind = np.random.choice(available)
+        else:
+            ind = np.random.choice(available, p=weights / weights.sum())
         mu.append(((X1[0][ind], X1[1][ind]), (X2[0][ind], X2[1][ind])))
     chosen.add(ind)
     chosen_list.append(ind)
-    print(str(len(mu)) + '\t' + str(sum(D2)), flush=True)
     return chosen, chosen_list, mu, D2
 
 
@@ -82,6 +41,10 @@ class BadgeSampling(Strategy):
         super(BadgeSampling, self).__init__(X, Y, idxs_lb, net, handler, args)
 
     def query(self, n):
+        if n < 0 or n > (~self.idxs_lb).sum():
+            raise ValueError('Invalid query size')
+        if n == 0:
+            return np.array([], dtype=int)
         idxs_unlabeled = np.arange(self.n_pool)[~self.idxs_lb]
         embs, probs = self.get_embedding(self.X[idxs_unlabeled], self.Y.numpy()[idxs_unlabeled], return_probs=True)
         embs = embs.numpy()

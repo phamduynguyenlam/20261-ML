@@ -1,67 +1,28 @@
+import gc
 import numpy as np
-from torch.utils.data import DataLoader
-from .strategy import Strategy
-import pickle
-import gc
-from scipy.spatial.distance import cosine
-import sys
-import gc
-from scipy.linalg import det
-from scipy.linalg import pinv as inv
-from copy import copy as copy
-from copy import deepcopy as deepcopy
 import torch
-from torch import nn
-import torchfile
-from torch.autograd import Variable
-import resnet
-import vgg
-import torch.optim as optim
-import pdb
-from torch.nn import functional as F
-import argparse
-import torch.nn as nn
-from collections import OrderedDict
-from scipy import stats
-import numpy as np
-import scipy.sparse as sp
-from itertools import product
-from sklearn.base import BaseEstimator, ClusterMixin, TransformerMixin
-from sklearn.metrics.pairwise import euclidean_distances
-from sklearn.metrics.pairwise import pairwise_distances_argmin_min
-from sklearn.utils.extmath import row_norms, squared_norm, stable_cumsum
-from sklearn.utils.sparsefuncs_fast import assign_rows_csr
-from sklearn.utils.sparsefuncs import mean_variance_axis
-from sklearn.utils.validation import _num_samples
-from sklearn.utils import check_array
-from sklearn.utils import gen_batches
-from sklearn.utils import check_random_state
-from sklearn.utils.validation import check_is_fitted
-from sklearn.utils.validation import FLOAT_DTYPES
-from sklearn.metrics.pairwise import rbf_kernel as rbf
-from sklearn.exceptions import ConvergenceWarning
-from sklearn.metrics import pairwise_distances
+from .strategy import Strategy
 
-
-def select(X, K, fisher, iterates, lamb=1, nLabeled=0):
+def select(X, K, fisher, iterates, lamb=1, nLabeled=0, device=None):
+    device = torch.device(device or ('cuda' if torch.cuda.is_available() else 'cpu'))
 
     numEmbs = len(X)
     indsAll = []
     dim = X.shape[-1]
     rank = X.shape[-2]
 
-    currentInv = torch.inverse(lamb * torch.eye(dim).cuda() + iterates.cuda() * nLabeled / (nLabeled + K))
+    currentInv = torch.inverse(lamb * torch.eye(dim).to(device) + iterates.to(device) * nLabeled / (nLabeled + K))
     X = X * np.sqrt(K / (nLabeled + K))
-    fisher = fisher.cuda()
+    fisher = fisher.to(device)
 
     # forward selection, over-sample by 2x
     print('forward selection...', flush=True)
     over_sample = 2
-    for i in range(int(over_sample *  K)):
+    for i in range(min(numEmbs, int(over_sample * K))):
 
         # check trace with low-rank updates (woodbury identity)
-        xt_ = X.cuda() 
-        innerInv = torch.inverse(torch.eye(rank).cuda() + xt_ @ currentInv @ xt_.transpose(1, 2)).detach()
+        xt_ = X.to(device)
+        innerInv = torch.inverse(torch.eye(rank).to(device) + xt_ @ currentInv @ xt_.transpose(1, 2)).detach()
         innerInv[torch.where(torch.isinf(innerInv))] = torch.sign(innerInv[torch.where(torch.isinf(innerInv))]) * np.finfo('float32').max
         traceEst = torch.diagonal(xt_ @ currentInv @ fisher @ currentInv @ xt_.transpose(1, 2) @ innerInv, dim1=-2, dim2=-1).sum(-1)
 
@@ -82,10 +43,10 @@ def select(X, K, fisher, iterates, lamb=1, nLabeled=0):
 
         indsAll.append(ind)
         print(i, ind, traceEst[ind], flush=True)
-       
+
         # commit to a low-rank update
-        xt_ = X[ind].unsqueeze(0).cuda()
-        innerInv = torch.inverse(torch.eye(rank).cuda() + xt_ @ currentInv @ xt_.transpose(1, 2)).detach()
+        xt_ = X[ind].unsqueeze(0).to(device)
+        innerInv = torch.inverse(torch.eye(rank).to(device) + xt_ @ currentInv @ xt_.transpose(1, 2)).detach()
         currentInv = (currentInv - currentInv @ xt_.transpose(1, 2) @ innerInv @ xt_ @ currentInv).detach()[0]
 
     # backward pruning
@@ -93,16 +54,16 @@ def select(X, K, fisher, iterates, lamb=1, nLabeled=0):
     for i in range(len(indsAll) - K):
 
         # select index for removal
-        xt_ = X[indsAll].cuda()
-        innerInv = torch.inverse(-1 * torch.eye(rank).cuda() + xt_ @ currentInv @ xt_.transpose(1, 2)).detach()
+        xt_ = X[indsAll].to(device)
+        innerInv = torch.inverse(-1 * torch.eye(rank).to(device) + xt_ @ currentInv @ xt_.transpose(1, 2)).detach()
         traceEst = torch.diagonal(xt_ @ currentInv @ fisher @ currentInv @ xt_.transpose(1, 2) @ innerInv, dim1=-2, dim2=-1).sum(-1)
         delInd = torch.argmin(-1 * traceEst).item()
         print(len(indsAll) - i, indsAll[delInd], -1 * traceEst[delInd].item(), flush=True)
 
 
         # low-rank update (woodbury identity)
-        xt_ = X[indsAll[delInd]].unsqueeze(0).cuda()
-        innerInv = torch.inverse(-1 * torch.eye(rank).cuda() + xt_ @ currentInv @ xt_.transpose(1, 2)).detach()
+        xt_ = X[indsAll[delInd]].unsqueeze(0).to(device)
+        innerInv = torch.inverse(-1 * torch.eye(rank).to(device) + xt_ @ currentInv @ xt_.transpose(1, 2)).detach()
         currentInv = (currentInv - currentInv @ xt_.transpose(1, 2) @ innerInv @ xt_ @ currentInv).detach()[0]
 
         del indsAll[delInd]
@@ -114,7 +75,7 @@ def select(X, K, fisher, iterates, lamb=1, nLabeled=0):
 
 class BaitSampling(Strategy):
     def __init__(self, X, Y, idxs_lb, net, handler, args):
-        super(BaitSampling, self).__init__(X, Y, idxs_lb, net, handler, args)        
+        super(BaitSampling, self).__init__(X, Y, idxs_lb, net, handler, args)
         self.lamb = args['lamb']
 
     def query(self, n):
@@ -130,7 +91,7 @@ class BaitSampling(Strategy):
         fisher = torch.zeros(xt.shape[-1], xt.shape[-1])
         rounds = int(np.ceil(len(self.X) / batchSize))
         for i in range(int(np.ceil(len(self.X) / batchSize))):
-            xt_ = xt[i * batchSize : (i + 1) * batchSize].cuda()
+            xt_ = xt[i * batchSize : (i + 1) * batchSize].to(self.device)
             op = torch.sum(torch.matmul(xt_.transpose(1,2), xt_) / (len(xt)), 0).detach().cpu()
             fisher = fisher + op
             xt_ = xt_.cpu()
@@ -144,7 +105,7 @@ class BaitSampling(Strategy):
         xt2 = xt[self.idxs_lb]
         rounds = int(np.ceil(len(xt2) / batchSize))
         for i in range(int(np.ceil(len(xt2) / batchSize))):
-            xt_ = xt2[i * batchSize : (i + 1) * batchSize].cuda()
+            xt_ = xt2[i * batchSize : (i + 1) * batchSize].to(self.device)
             op = torch.sum(torch.matmul(xt_.transpose(1,2), xt_) / (len(xt2)), 0).detach().cpu()
             init = init + op
             xt_ = xt_.cpu()
@@ -152,5 +113,5 @@ class BaitSampling(Strategy):
             torch.cuda.empty_cache()
             gc.collect()
 
-        chosen = select(xt[idxs_unlabeled], n, fisher, init, lamb=self.lamb, nLabeled=np.sum(self.idxs_lb))
+        chosen = select(xt[idxs_unlabeled], n, fisher, init, lamb=self.lamb, nLabeled=np.sum(self.idxs_lb), device=self.device)
         return idxs_unlabeled[chosen]

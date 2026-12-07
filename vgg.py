@@ -11,15 +11,16 @@ cfg = {
 
 
 class VGG(nn.Module):
-    def __init__(self, vgg_name):
+    def __init__(self, vgg_name, num_classes=10, dropout=0.0):
         super(VGG, self).__init__()
         self.features = self._make_layers(cfg[vgg_name])
-        self.classifier = nn.Linear(512, 10)
+        self.classifier = nn.Linear(512, num_classes)
+        self.dropout = nn.Dropout(dropout)
 
     def forward(self, x):
         out = self.features(x)
         emb = out.view(out.size(0), -1)
-        out = self.classifier(emb)
+        out = self.classifier(self.dropout(emb))
         return out, emb
 
     def _make_layers(self, cfg):

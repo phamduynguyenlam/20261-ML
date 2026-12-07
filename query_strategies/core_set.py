@@ -4,7 +4,7 @@ from .strategy import Strategy
 from sklearn.neighbors import NearestNeighbors
 import pickle
 from datetime import datetime
-from sklearn.metrics import pairwise_distances
+from sklearn.metrics import pairwise_distances, pairwise_distances_chunked
 
 class CoreSet(Strategy):
     def __init__(self, X, Y, idxs_lb, net, handler, args, tor=1e-4):
@@ -13,11 +13,17 @@ class CoreSet(Strategy):
 
     def furthest_first(self, X, X_set, n):
         m = np.shape(X)[0]
+        if n < 0 or n > m:
+            raise ValueError('Invalid query size')
+        if n == 0:
+            return []
         if np.shape(X_set)[0] == 0:
             min_dist = np.tile(float("inf"), m)
         else:
-            dist_ctr = pairwise_distances(X, X_set)
-            min_dist = np.amin(dist_ctr, axis=1)
+            min_dist = np.concatenate([
+                block.min(axis=1) for block in
+                pairwise_distances_chunked(X, X_set, working_memory=128)
+            ])
 
         idxs = []
 
@@ -25,8 +31,8 @@ class CoreSet(Strategy):
             idx = min_dist.argmax()
             idxs.append(idx)
             dist_new_ctr = pairwise_distances(X, X[[idx], :])
-            for j in range(m):
-                min_dist[j] = min(min_dist[j], dist_new_ctr[j, 0])
+            min_dist = np.minimum(min_dist, dist_new_ctr[:, 0])
+            min_dist[idxs] = -np.inf
 
         return idxs
 

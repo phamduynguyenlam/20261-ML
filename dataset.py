@@ -19,19 +19,19 @@ def get_dataset(name, path):
 def get_MNIST(path):
     raw_tr = datasets.MNIST(path + '/MNIST', train=True, download=True)
     raw_te = datasets.MNIST(path + '/MNIST', train=False, download=True)
-    X_tr = raw_tr.train_data
-    Y_tr = raw_tr.train_labels
-    X_te = raw_te.test_data
-    Y_te = raw_te.test_labels
+    X_tr = raw_tr.data
+    Y_tr = raw_tr.targets
+    X_te = raw_te.data
+    Y_te = raw_te.targets
     return X_tr, Y_tr, X_te, Y_te
 
 def get_FashionMNIST(path):
     raw_tr = datasets.FashionMNIST(path + '/FashionMNIST', train=True, download=True)
     raw_te = datasets.FashionMNIST(path + '/FashionMNIST', train=False, download=True)
-    X_tr = raw_tr.train_data
-    Y_tr = raw_tr.train_labels
-    X_te = raw_te.test_data
-    Y_te = raw_te.test_labels
+    X_tr = raw_tr.data
+    Y_tr = raw_tr.targets
+    X_te = raw_te.data
+    Y_te = raw_te.targets
     return X_tr, Y_tr, X_te, Y_te
 
 def get_SVHN(path):
@@ -50,7 +50,6 @@ def get_CIFAR10(path):
     Y_tr = torch.from_numpy(np.array(data_tr.targets))
     X_te = data_te.data
     Y_te = torch.from_numpy(np.array(data_te.targets))
-    return X_tr, Y_tr, X_te, Y_te
     return X_tr, Y_tr, X_te, Y_te
 
 def get_handler(name):
@@ -74,7 +73,7 @@ class DataHandler1(Dataset):
     def __getitem__(self, index):
         x, y = self.X[index], self.Y[index]
         if self.transform is not None:
-            x = Image.fromarray(x.numpy(), mode='L')
+            x = Image.fromarray(np.asarray(x), mode='L')
             x = self.transform(x)
         return x, y, index
 
@@ -106,7 +105,7 @@ class DataHandler3(Dataset):
     def __getitem__(self, index):
         x, y = self.X[index], self.Y[index]
         if self.transform is not None:
-            x = Image.fromarray(x)
+            x = Image.fromarray(np.asarray(x))
             x = self.transform(x)
         return x, y, index
 

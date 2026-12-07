@@ -11,4 +11,4 @@ class LeastConfidenceDropout(Strategy):
 		idxs_unlabeled = np.arange(self.n_pool)[~self.idxs_lb]
 		probs = self.predict_prob_dropout(self.X[idxs_unlabeled], self.Y.numpy()[idxs_unlabeled], self.n_drop)
 		U = probs.max(1)[0]
-		return idxs_unlabeled[U.sort()[1][:n]]
+		return idxs_unlabeled[U.sort()[1][:n].cpu().numpy()]

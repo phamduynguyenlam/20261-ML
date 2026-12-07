@@ -67,8 +67,9 @@ class Bottleneck(nn.Module):
 
 
 class ResNet(nn.Module):
-    def __init__(self, block, num_blocks, num_classes=10):
+    def __init__(self, block, num_blocks, num_classes=10, dropout=0.0):
         super(ResNet, self).__init__()
+        self.dropout = nn.Dropout(dropout)
         self.in_planes = 16
         self.embDim = 128 * block.expansion
         self.conv1 = nn.Conv2d(3, 16, kernel_size=3, stride=1, padding=1, bias=False)
@@ -94,7 +95,7 @@ class ResNet(nn.Module):
         out = self.layer4(out)
         out = F.avg_pool2d(out, 4)
         emb = out.view(out.size(0), -1)
-        out = self.linear(emb)
+        out = self.linear(self.dropout(emb))
         return out, emb
     def get_embedding_dim(self):
         return self.embDim

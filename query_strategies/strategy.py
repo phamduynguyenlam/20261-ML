@@ -19,7 +19,11 @@ class Strategy:
         self.handler = handler
         self.args = args
         self.n_pool = len(Y)
-        use_cuda = torch.cuda.is_available()
+        requested = args.get('device', 'auto')
+        if requested == 'auto':
+            requested = 'cuda' if torch.cuda.is_available() else 'cpu'
+        self.device = torch.device(requested)
+        self.n_classes = args.get('n_classes', int(torch.as_tensor(Y).max()) + 1)
 
     def query(self, n):
         pass
@@ -31,7 +35,7 @@ class Strategy:
         self.clf.train()
         accFinal = 0.
         for batch_idx, (x, y, idxs) in enumerate(loader_tr):
-            x, y = Variable(x.cuda()), Variable(y.cuda())
+            x, y = Variable(x.to(self.device)), Variable(y.to(self.device))
             optimizer.zero_grad()
             out, e1 = self.clf(x)
             loss = F.cross_entropy(out, y)
@@ -45,44 +49,31 @@ class Strategy:
         return accFinal / len(loader_tr.dataset.X), loss.item()
 
  
-    def train(self, reset=True, optimizer=0, verbose=True, data=[], net=[]):
-        def weight_reset(m):
-            newLayer = deepcopy(m)
-            if isinstance(m, nn.Conv2d) or isinstance(m, nn.Linear):
-                m.reset_parameters()
-
-        n_epoch = self.args['n_epoch']
-        if reset: self.clf =  self.net.apply(weight_reset).cuda()
-        if type(net) != list: self.clf = net
-        if type(optimizer) == int: optimizer = optim.Adam(self.clf.parameters(), lr = self.args['lr'], weight_decay=0)
-
-        idxs_train = np.arange(self.n_pool)[self.idxs_lb]
-        loader_tr = DataLoader(self.handler(self.X[idxs_train], torch.Tensor(self.Y.numpy()[idxs_train]).long(), transform=self.args['transform']), shuffle=True, **self.args['loader_tr_args'])
-        if len(data) > 0:
-            loader_tr = DataLoader(self.handler(data[0], torch.Tensor(data[1]).long(), transform=self.args['transform']), shuffle=True, **self.args['loader_tr_args'])
-
-        epoch = 1
-        accCurrent = 0.
-        bestAcc = 0.
-        attempts = 0
-        while accCurrent < 0.99: 
-            accCurrent, lossCurrent = self._train(epoch, loader_tr, optimizer)
-            if bestAcc < accCurrent:
-                bestAcc = accCurrent
-                attempts = 0
-            else: attempts += 1
-            epoch += 1
-            if verbose: print(str(epoch) + ' ' + str(attempts) + ' training accuracy: ' + str(accCurrent), flush=True)
-            # reset if not converging
-            if (epoch % 1000 == 0) and (accCurrent < 0.2) and (self.args['modelType'] != 'linear'):
-                self.clf = self.net.apply(weight_reset)
-                optimizer = optim.Adam(self.clf.parameters(), lr = self.args['lr'], weight_decay=0)
-            if attempts >= 50 and self.args['modelType'] == 'linear': break 
-            #if attempts >= 50 and self.args['modelType'] != 'linear' and len(idxs_train) > 1000:
-            #    self.clf = self.net.apply(weight_reset)
-            #    optimizer = optim.Adam(self.clf.parameters(), lr = self.args['lr'], weight_decay=0)
-            #    attempts = 0
-
+    def train(self, reset=True, optimizer=0, verbose=True, data=None, net=None):
+        max_epochs = self.args.get('max_epochs', self.args['n_epoch'])
+        if max_epochs < 1:
+            raise ValueError('max_epochs must be positive')
+        if net is not None:
+            self.clf = net.to(self.device)
+        elif reset or not hasattr(self, 'clf'):
+            # A fresh copy also resets BatchNorm running statistics each round.
+            self.clf = deepcopy(self.net).to(self.device)
+        if isinstance(optimizer, int):
+            optimizer = optim.Adam(self.clf.parameters(), lr=self.args['lr'])
+        idxs = np.flatnonzero(self.idxs_lb)
+        X, Y = (self.X[idxs], self.Y[idxs]) if data is None else data
+        if len(Y) == 0:
+            raise ValueError('Cannot train without labeled samples')
+        loader = DataLoader(self.handler(X, torch.as_tensor(Y).long(),
+                            transform=self.args['transform']), shuffle=True,
+                            **self.args['loader_tr_args'])
+        self.epochs_trained = 0
+        for epoch in range(1, max_epochs + 1):
+            accuracy, loss = self._train(epoch, loader, optimizer)
+            self.epochs_trained = epoch
+            if verbose:
+                print(f'{epoch}/{max_epochs} training accuracy: {accuracy:.4f}', flush=True)
+        return self.epochs_trained
 
     def train_val(self, valFrac=0.1, opt='adam', verbose=False):
         def weight_reset(m):
@@ -93,7 +84,7 @@ class Strategy:
 
         if verbose: print(' ',flush=True)
         if verbose: print('getting validation minimizing number of epochs', flush=True)
-        self.clf =  self.net.apply(weight_reset).cuda()
+        self.clf =  self.net.apply(weight_reset).to(self.device)
         if opt == 'adam': optimizer = optim.Adam(self.clf.parameters(), lr=self.args['lr'], weight_decay=0)
         if opt == 'sgd': optimizer = optim.SGD(self.clf.parameters(), lr=self.args['lr'], weight_decay=0)
 
@@ -112,7 +103,7 @@ class Strategy:
         ce = nn.CrossEntropyLoss()
         valTensor = torch.Tensor(self.Y.numpy()[idxs_val]).long()
         attemptThresh = 10
-        while True:
+        while epoch <= self.args.get('max_epochs', self.args['n_epoch']):
             accCurrent, lossCurrent = self._train(epoch, loader_tr, optimizer)
             valPreds = self.predict_prob(self.X[idxs_val], valTensor, exp=False)
             loss = ce(valPreds, valTensor).item()
@@ -149,7 +140,7 @@ class Strategy:
         for m in range(nEns):
 
             # initialize new model and optimizer
-            net =  self.net.apply(weight_reset).cuda()
+            net =  self.net.apply(weight_reset).to(self.device)
             if opt == 'adam': optimizer = optim.Adam(net.parameters(), lr=self.args['lr'], weight_decay=0)
             if opt == 'sgd': optimizer = optim.SGD(net.parameters(), lr=self.args['lr'], weight_decay=0)
         
@@ -162,7 +153,7 @@ class Strategy:
                 correct = lossTrain = 0.
                 net = net.train()
                 for ind, (x, y, _) in enumerate(loader_tr):
-                    x, y = x.cuda(), y.cuda()
+                    x, y = x.to(self.device), y.to(self.device)
                     optimizer.zero_grad()
                     output, _ = net(x)
                     correct += torch.sum(output.argmax(1) == y).item()
@@ -195,20 +186,20 @@ class Strategy:
 
     def getNet(self, params):
         i = 0
-        model = deepcopy(self.clf).cuda()
+        model = deepcopy(self.clf).to(self.device)
         for p in model.parameters():
             L = len(p.flatten())
             param = params[i:(i + L)]
-            p.data = param.view(p.size())
+            p.data = param.view(p.size()).to(self.device)
             i += L
         return model
 
     def fitBatchnorm(self, model):
         idxs_train = np.arange(self.n_pool)[self.idxs_lb]
         loader_tr = DataLoader(self.handler(self.X[idxs_train], torch.Tensor(self.Y.numpy()[idxs_train]).long(), transform=self.args['transform']), shuffle=True, **self.args['loader_tr_args'])
-        model = model.cuda()
+        model = model.to(self.device)
         for ind, (x, y, _) in enumerate(loader_tr):
-            x, y = x.cuda(), y.cuda()
+            x, y = x.to(self.device), y.to(self.device)
             output = model(x)
         return model
 
@@ -218,7 +209,7 @@ class Strategy:
         i = np.random.randint(nEns)
         z = torch.randn(k, 1)
         weightSample = weights[i].view(-1) - torch.mm(iterates[i].t(), z).view(-1) / np.sqrt(k)
-        sampleNet = self.getNet(weightSample).cuda()
+        sampleNet = self.getNet(weightSample).to(self.device)
         sampleNet = self.fitBatchnorm(sampleNet)
         return sampleNet
 
@@ -246,7 +237,7 @@ class Strategy:
         P = torch.zeros(len(Y)).long()
         with torch.no_grad():
             for x, y, idxs in loader_te:
-                x, y = Variable(x.cuda()), Variable(y.cuda())
+                x, y = Variable(x.to(self.device)), Variable(y.to(self.device))
                 out, e1 = self.clf(x)
                 pred = out.max(1)[1]
                 P[idxs] = pred.data.cpu()
@@ -257,10 +248,10 @@ class Strategy:
 
         loader_te = DataLoader(self.handler(X, Y, transform=self.args['transformTest']), shuffle=False, **self.args['loader_te_args'])
         model = model.eval()
-        probs = torch.zeros([len(Y), len(np.unique(self.Y))])
+        probs = torch.zeros([len(Y), self.n_classes])
         with torch.no_grad():
             for x, y, idxs in loader_te:
-                x, y = Variable(x.cuda()), Variable(y.cuda())
+                x, y = Variable(x.to(self.device)), Variable(y.to(self.device))
                 out, e1 = model(x)
                 if exp: out = F.softmax(out, dim=1)
                 probs[idxs] = out.cpu().data
@@ -268,47 +259,43 @@ class Strategy:
         return probs
 
     def predict_prob_dropout(self, X, Y, n_drop):
-        loader_te = DataLoader(self.handler(X, Y, transform=self.args['transformTest']),
-                            shuffle=False, **self.args['loader_te_args'])
-
-        self.clf.train()
-        probs = torch.zeros([len(Y), len(np.unique(Y))])
-        with torch.no_grad():
-            for i in range(n_drop):
-                print('n_drop {}/{}'.format(i+1, n_drop))
-                for x, y, idxs in loader_te:
-                    x, y = Variable(x.cuda()), Variable(y.cuda())
-                    out, e1 = self.clf(x)
-                    prob = F.softmax(out, dim=1)
-                    probs[idxs] += out.cpu().data
-        probs /= n_drop
-        
-        return probs
+        return self.predict_prob_dropout_split(X, Y, n_drop).mean(0)
 
     def predict_prob_dropout_split(self, X, Y, n_drop):
-        loader_te = DataLoader(self.handler(X, Y, transform=self.args['transformTest']),
+        if n_drop < 2:
+            raise ValueError('MC dropout needs at least two passes')
+        dropout_types = (nn.Dropout, nn.Dropout1d, nn.Dropout2d, nn.Dropout3d)
+        modules = list(self.clf.modules())
+        states = [m.training for m in modules]
+        drops = [m for m in modules if isinstance(m, dropout_types) and m.p > 0]
+        if not drops:
+            raise ValueError('MC dropout requires a model with nonzero dropout')
+        loader = DataLoader(self.handler(X, Y, transform=self.args['transformTest']),
                             shuffle=False, **self.args['loader_te_args'])
-
-        self.clf.train()
-        probs = torch.zeros([n_drop, len(Y), len(np.unique(Y))])
-        with torch.no_grad():
-            for i in range(n_drop):
-                print('n_drop {}/{}'.format(i+1, n_drop))
-                for x, y, idxs in loader_te:
-                    x, y = Variable(x.cuda()), Variable(y.cuda())
-                    out, e1 = self.clf(x)
-                    probs[i][idxs] += F.softmax(out, dim=1).cpu().data
-            return probs
+        probs = torch.zeros(n_drop, len(Y), self.n_classes)
+        try:
+            self.clf.eval()  # Keep BatchNorm statistics frozen during acquisition.
+            for m in drops:
+                m.train()
+            with torch.no_grad():
+                for i in range(n_drop):
+                    for x, _, idxs in loader:
+                        out, _ = self.clf(x.to(self.device))
+                        probs[i, idxs] = out.softmax(1).cpu()
+        finally:
+            for m, state in zip(modules, states):
+                m.training = state
+        return probs
 
     def get_embedding(self, X, Y, return_probs=False):
         loader_te = DataLoader(self.handler(X, Y, transform=self.args['transformTest']),
                             shuffle=False, **self.args['loader_te_args'])
         self.clf.eval()
         embedding = torch.zeros([len(Y), self.clf.get_embedding_dim()])
-        probs = torch.zeros(len(Y), self.clf.linear.out_features)
+        probs = torch.zeros(len(Y), self.n_classes)
         with torch.no_grad():
             for x, y, idxs in loader_te:
-                x, y = Variable(x.cuda()), Variable(y.cuda())
+                x, y = Variable(x.to(self.device)), Variable(y.to(self.device))
                 out, e1 = self.clf(x)
                 embedding[idxs] = e1.data.cpu()
                 if return_probs:
@@ -324,13 +311,13 @@ class Strategy:
         
         embDim = model.get_embedding_dim()
         model.eval()
-        nLab = len(np.unique(Y))
+        nLab = self.n_classes
         embedding = np.zeros([len(Y), embDim * nLab])
         loader_te = DataLoader(self.handler(X, Y, transform=self.args['transformTest']),
                             shuffle=False, **self.args['loader_te_args'])
         with torch.no_grad():
             for x, y, idxs in loader_te:
-                x, y = Variable(x.cuda()), Variable(y.cuda())
+                x, y = Variable(x.to(self.device)), Variable(y.to(self.device))
                 cout, out = model(x)
                 out = out.data.cpu().numpy()
                 batchProbs = F.softmax(cout, dim=1).data.cpu().numpy()
@@ -350,7 +337,7 @@ class Strategy:
 
         embDim = model.get_embedding_dim()
         model.eval()
-        nLab = len(np.unique(Y))
+        nLab = self.n_classes
 
         embedding = np.zeros([len(Y), nLab, embDim * nLab])
         for ind in range(nLab):
@@ -358,7 +345,7 @@ class Strategy:
                             shuffle=False, **self.args['loader_te_args'])
             with torch.no_grad():
                 for x, y, idxs in loader_te:
-                    x, y = Variable(x.cuda()), Variable(y.cuda())
+                    x, y = Variable(x.to(self.device)), Variable(y.to(self.device))
                     cout, out = model(x)
                     out = out.data.cpu().numpy()
                     batchProbs = F.softmax(cout, dim=1).data.cpu().numpy()

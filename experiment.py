@@ -1,0 +1,90 @@
+"""Reproducibility, acquisition validation and atomic round checkpoints."""
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+
+import numpy as np
+import torch
+
+
+def seed_everything(seed):
+    os.environ.setdefault('CUBLAS_WORKSPACE_CONFIG', ':4096:8')
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    torch.use_deterministic_algorithms(True)
+
+
+def validate_query(indices, n, labeled):
+    indices = np.asarray(indices)
+    if indices.ndim != 1 or len(indices) != n or indices.dtype.kind not in 'iu':
+        raise ValueError(f'Acquisition must return exactly {n} integer indices')
+    if np.any(indices < 0) or np.any(indices >= len(labeled)):
+        raise ValueError('Acquisition returned an index outside the pool')
+    if len(np.unique(indices)) != n or labeled[indices].any():
+        raise ValueError('Acquisition returned duplicate or already labeled indices')
+    return indices
+
+
+def data_fingerprint(*arrays):
+    digest = hashlib.sha256()
+    for array in arrays:
+        array = np.ascontiguousarray(array)
+        digest.update(str((array.shape, str(array.dtype))).encode())
+        digest.update(memoryview(array).cast('B'))
+    return digest.hexdigest()
+
+
+def rng_state():
+    return {'python': random.getstate(), 'numpy': np.random.get_state(),
+            'torch': torch.get_rng_state(),
+            'cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+
+
+def restore_rng(state):
+    random.setstate(state['python'])
+    np.random.set_state(state['numpy'])
+    torch.set_rng_state(state['torch'])
+    if torch.cuda.is_available() and state['cuda'] is not None:
+        torch.cuda.set_rng_state_all(state['cuda'])
+
+
+def write_results(directory, history):
+    target = Path(directory) / 'metrics.csv'
+    temporary = target.with_suffix('.csv.tmp')
+    with temporary.open('w', newline='', encoding='utf-8') as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(history[0]))
+        writer.writeheader()
+        writer.writerows(history)
+    temporary.replace(target)
+
+
+def save_round(directory, strategy, config, fingerprint, history, selections):
+    target = Path(directory) / 'checkpoint.pt'
+    temporary = target.with_suffix('.pt.tmp')
+    torch.save({'config': config, 'fingerprint': fingerprint,
+                'model': {k: v.detach().cpu() for k, v in strategy.clf.state_dict().items()},
+                'labeled': strategy.idxs_lb.copy(), 'history': history,
+                'selections': selections, 'rng': rng_state()}, temporary)
+    temporary.replace(target)
+    write_results(directory, history)
+    selection_path = Path(directory) / 'selections.json'
+    temporary = selection_path.with_suffix('.json.tmp')
+    temporary.write_text(json.dumps(selections, indent=2), encoding='utf-8')
+    temporary.replace(selection_path)
+
+
+def validate_resume(saved, config, fingerprint):
+    mutable = {'resume', 'output', 'path', 'rounds', 'nEnd', 'device'}
+    changes = [key for key in config if key not in mutable and saved['config'].get(key) != config[key]]
+    if changes:
+        raise ValueError('Resume configuration differs: ' + ', '.join(changes))
+    if saved['fingerprint'] != fingerprint:
+        raise ValueError('Resume dataset/pool differs from checkpoint')

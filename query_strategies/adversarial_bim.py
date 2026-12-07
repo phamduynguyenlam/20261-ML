@@ -42,7 +42,7 @@ class AdversarialBIM(Strategy):
 			x, y, idx = data_pool[i]
 			dis[i] = self.cal_dis(x)
 
-		self.clf.cuda()
+		self.clf.to(self.device)
 
 		return idxs_unlabeled[dis.argsort()[:n]]
 
