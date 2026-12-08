@@ -63,9 +63,11 @@ Khi `--val-per-round` khác 0, sau truncation pool train được chia ngẫu nh
 thành 80% ứng viên train và 20% ứng viên validation bằng RNG riêng theo seed.
 Pool validation không được query hay đưa vào training; mỗi round chỉ mở tiếp
 các nhãn validation theo thứ tự cố định sau khi đã chọn batch train.
-`--nQuery` và `--nEnd` tính tổng nhãn train + validation. Ví dụ với
-`nStart=100`, `nQuery=100`, `val-per-round=20`, 45 round và `nEnd=4600`,
-kết quả có 3.700 nhãn train và 900 nhãn validation.
+`--nQuery` và `--nEnd` tính tổng nhãn train + validation. `nQuery=100` với
+`val-per-round=10` mở 90 nhãn train và 10 nhãn validation mỗi round. Với
+`nStart=100`, `nEnd=5000`, sẽ có 49 acquisition round (50 mốc tính cả round 0),
+4.510 nhãn train và 490 nhãn validation. Tổng ngân sách 5.000 nhãn bằng
+baseline có `nEnd=5000`.
 
 Chạy smoke test hai round trước:
 
@@ -73,13 +75,13 @@ Chạy smoke test hai round trước:
 python -u run.py --data MNIST --model mlp --alg bandit --nStart 100 --nQuery 100 --val-per-round 20 --nEnd 300 --rounds 2 --trunc 1000 --nEmb 128 --dropout 0.5 --n-drop 20 --lr 0.001 --max-epochs 2 --seed 0 --device auto --output results/mnist_bandit_smoke
 ```
 
-Lệnh mục tiêu 45 round:
+Lệnh mục tiêu với tổng ngân sách 5.000 nhãn:
 
 ```powershell
 python -u run.py `
   --data MNIST --model mlp --alg bandit `
-  --nStart 100 --nQuery 100 --val-per-round 20 `
-  --nEnd 4600 --rounds 45 `
+  --nStart 100 --nQuery 100 --val-per-round 10 `
+  --nEnd 5000 --rounds 49 `
   --trunc 10000 --nEmb 128 `
   --dropout 0.5 --n-drop 20 `
   --lr 0.001 --max-epochs 50 `
@@ -87,7 +89,7 @@ python -u run.py `
   --bandit-epsilon 0.2 --bandit-warmup 5 `
   --bandit-updates 10 `
   --seed 0 --device auto `
-  --output results/mnist_bandit_80train20val_seed0
+  --output results/mnist_bandit_90train10val_seed0
 ```
 
 `checkpoint.pt` lưu classifier, partition/reveal state, bandit, optimizer,
@@ -97,8 +99,8 @@ feature và batch ứng viên của từng arm. Baseline cũng hỗ trợ
 train hoặc tổng số nhãn đã mở:
 
 ```powershell
-python scripts/plot_results.py results/mnist_bandit_80train20val_seed0 --budget-axis labels_train
-python scripts/plot_results.py results/mnist_bandit_80train20val_seed0 --budget-axis labels_total --output results/mnist_bandit_total.png
+python scripts/plot_results.py results/mnist_bandit_90train10val_seed0 --budget-axis labels_train
+python scripts/plot_results.py results/mnist_bandit_90train10val_seed0 --budget-axis labels_total --output results/mnist_bandit_total.png
 ```
 
 Runner `scripts/run_experiments.py` mặc định thí nghiệm MNIST mới: MLP embedding
