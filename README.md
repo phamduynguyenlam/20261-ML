@@ -49,6 +49,58 @@ Mặc định chung của `run.py` (có thể ghi đè từng tham số):
 dataset (10 lần train nếu tính cả vòng ban đầu). Có thể ghi đè từng tham số
 qua CLI. Batch truy vấn là số mẫu lấy thêm nhãn mỗi vòng.
 
+## Contextual bandit với validation tuần tự
+
+`--alg bandit` dùng một mạng hồi quy reward tức thời để chọn giữa bốn batch
+ứng viên Random, BALD, BADGE và CoreSet. Mỗi proposer dùng chung classifier
+hiện tại; acquisition không huấn luyện thử classifier riêng. Bandit warm-up
+5 round theo round-robin, sau đó chọn bằng epsilon-greedy (mặc định
+`epsilon=0.2`) và cập nhật MSE trên replay buffer tối đa 256 transition.
+Reward là `val_ce_before - val_ce_after`; reward âm được giữ nguyên. Test chỉ
+dùng để báo cáo accuracy.
+
+Khi `--val-per-round` khác 0, sau truncation pool train được chia ngẫu nhiên
+thành 80% ứng viên train và 20% ứng viên validation bằng RNG riêng theo seed.
+Pool validation không được query hay đưa vào training; mỗi round chỉ mở tiếp
+các nhãn validation theo thứ tự cố định sau khi đã chọn batch train.
+`--nQuery` và `--nEnd` tính tổng nhãn train + validation. Ví dụ với
+`nStart=100`, `nQuery=100`, `val-per-round=20`, 45 round và `nEnd=4600`,
+kết quả có 3.700 nhãn train và 900 nhãn validation.
+
+Chạy smoke test hai round trước:
+
+```powershell
+python -u run.py --data MNIST --model mlp --alg bandit --nStart 100 --nQuery 100 --val-per-round 20 --nEnd 300 --rounds 2 --trunc 1000 --nEmb 128 --dropout 0.5 --n-drop 20 --lr 0.001 --max-epochs 2 --seed 0 --device auto --output results/mnist_bandit_smoke
+```
+
+Lệnh mục tiêu 45 round:
+
+```powershell
+python -u run.py `
+  --data MNIST --model mlp --alg bandit `
+  --nStart 100 --nQuery 100 --val-per-round 20 `
+  --nEnd 4600 --rounds 45 `
+  --trunc 10000 --nEmb 128 `
+  --dropout 0.5 --n-drop 20 `
+  --lr 0.001 --max-epochs 50 `
+  --bandit-hidden 32 --bandit-lr 0.001 `
+  --bandit-epsilon 0.2 --bandit-warmup 5 `
+  --bandit-updates 10 `
+  --seed 0 --device auto `
+  --output results/mnist_bandit_80train20val_seed0
+```
+
+`checkpoint.pt` lưu classifier, partition/reveal state, bandit, optimizer,
+replay buffer và RNG tại round hoàn tất. `bandit_history.json` lưu score,
+feature và batch ứng viên của từng arm. Baseline cũng hỗ trợ
+`--val-per-round 20` nhưng không cập nhật bandit. Vẽ accuracy theo số nhãn
+train hoặc tổng số nhãn đã mở:
+
+```powershell
+python scripts/plot_results.py results/mnist_bandit_80train20val_seed0 --budget-axis labels_train
+python scripts/plot_results.py results/mnist_bandit_80train20val_seed0 --budget-axis labels_total --output results/mnist_bandit_total.png
+```
+
 Runner `scripts/run_experiments.py` mặc định thí nghiệm MNIST mới: MLP embedding
 128, 100 nhãn ban đầu, batch acquisition **20**, ngân sách **1000** nhãn,
 Adam lr **0.001**, **50** epoch/round và dropout **0.5 cho cả sáu phương pháp**.
@@ -140,3 +192,6 @@ embedding VGG, train ResNet và MC dropout/BatchNorm. BatchBALD batch 1 được
 chiếu BALD; greedy exact được so với liệt kê trực tiếp mọi nhãn; kiểm tra chuyển
 exact → sampled, batch 20 hữu hạn, xác suất 0, minibatch invariance, khôi phục
 context khi lỗi, RNG isolation và resume khớp selections/trọng số với chạy liền.
+Bandit kiểm tra phân vùng/reveal pool, tách validation khỏi train/query, action
+không phụ thuộc nhãn chưa mở hoặc nhãn test, reward âm, warm-up, replay/update
+và resume khớp chạy liền.

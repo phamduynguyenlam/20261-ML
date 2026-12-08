@@ -112,6 +112,11 @@ class PipelineTests(unittest.TestCase):
         with patch('sys.argv', ['plot_results.py', str(self.root), '--output', str(target)]), contextlib.redirect_stdout(io.StringIO()):
             main()
         self.assertGreater(target.stat().st_size, 1000)
+        total_target = self.root / 'curves_total.png'
+        with patch('sys.argv', ['plot_results.py', str(self.root), '--budget-axis',
+                                'labels_total', '--output', str(total_target)]), contextlib.redirect_stdout(io.StringIO()):
+            main()
+        self.assertGreater(total_target.stat().st_size, 1000)
 
     def test_fashion_tensor_and_numpy(self):
         X, Y, _, _ = self.data
@@ -160,6 +165,87 @@ class PipelineTests(unittest.TestCase):
         self.assertFalse(torch.equal(probs[0], probs[1]))
         self.assertTrue(torch.equal(before, strategy.clf.bn.running_mean))
         self.assertTrue(strategy.clf.training)
+
+    def test_validation_budget_and_pool_separation(self):
+        saved, directory = self.execute(
+            'validation', 'rand',
+            ['--nEnd', '14', '--val-per-round', '1'],
+        )
+        self.assertEqual([row['labels_train'] for row in saved['history']], [6, 9, 12])
+        self.assertEqual([row['labels_val'] for row in saved['history']], [0, 1, 2])
+        self.assertEqual([row['labels_total'] for row in saved['history']], [6, 10, 14])
+        self.assertEqual(int(saved['labeled'].sum()), 12)
+        pool = saved['pool_state']
+        self.assertEqual(len(pool['train_positions']), 19)
+        self.assertEqual(len(pool['validation_positions']), 5)
+        train_original = set(pool['original_indices'][pool['train_positions']])
+        validation_original = set(pool['original_indices'][pool['validation_positions']])
+        self.assertFalse(train_original & validation_original)
+        self.assertTrue(set(sum(saved['selections'], [])).issubset(train_original))
+        self.assertTrue(set(pool['validation_positions']).isdisjoint(pool['train_positions']))
+        rows = pd.read_csv(directory / 'metrics.csv')
+        self.assertIn('labels_total', rows.columns)
+        self.assertTrue(pd.isna(rows.iloc[0]['val_ce_before']))
+
+    def test_existing_acquisition_methods_support_validation_batches(self):
+        extra = [
+            '--nEnd', '10', '--val-per-round', '1', '--dropout', '0.5',
+            '--n-drop', '2', '--rounds', '1',
+        ]
+        for alg in ('rand', 'entropy', 'coreset', 'badge', 'bald'):
+            saved, _ = self.execute(f'validation-{alg}', alg, extra)
+            self.assertEqual(saved['history'][-1]['labels_train'], 9, alg)
+            self.assertEqual(saved['history'][-1]['labels_val'], 1, alg)
+            self.assertEqual(saved['history'][-1]['labels_total'], 10, alg)
+
+    def test_bandit_two_round_resume_matches_continuous_run(self):
+        common = [
+            '--nEnd', '14', '--val-per-round', '1', '--dropout', '0.5',
+            '--n-drop', '2', '--bandit-warmup', '1', '--bandit-updates', '2',
+        ]
+        full, _ = self.execute(
+            'bandit-full', 'bandit', [*common, '--rounds', '2']
+        )
+        first, directory = self.execute(
+            'bandit-resumed', 'bandit', [*common, '--rounds', '1']
+        )
+        self.assertEqual(first['history'][-1]['round'], 1)
+        resumed, resumed_directory = self.execute(
+            'bandit-resumed', 'bandit',
+            [*common, '--rounds', '2', '--resume',
+             str(directory / 'checkpoint.pt')],
+        )
+        self.assertEqual(full['selections'], resumed['selections'])
+        self.assertEqual(full['pool_state']['validation_cursor'],
+                         resumed['pool_state']['validation_cursor'])
+        self.assertEqual(full['bandit']['update_count'], 2)
+        self.assertEqual(resumed['bandit']['update_count'], 2)
+        self.assertEqual(len(full['bandit']['replay']), 2)
+        self.assertEqual(len(resumed['bandit']['replay']), 2)
+        details = full['bandit_history']
+        self.assertEqual([len(row['validation_indices']) for row in details], [1, 2])
+        for expected, actual in zip(full['history'], resumed['history']):
+            self.assertEqual(expected['selected_arm'], actual['selected_arm'])
+            self.assertEqual(expected['reward'], actual['reward'])
+            self.assertEqual(expected['accuracy'], actual['accuracy'])
+        for key, value in full['model'].items():
+            self.assertTrue(torch.equal(value, resumed['model'][key]), key)
+        for key, value in full['bandit']['network'].items():
+            self.assertTrue(torch.equal(value, resumed['bandit']['network'][key]), key)
+        self.assertTrue((resumed_directory / 'bandit_history.json').exists())
+
+    def test_test_labels_do_not_change_bandit_actions(self):
+        test_x, test_y = self.data[2], self.data[3]
+        changed_data = (self.data[0], self.data[1], test_x,
+                        test_y.roll(1))
+        common = [
+            '--nEnd', '10', '--val-per-round', '1', '--dropout', '0.5',
+            '--n-drop', '2', '--rounds', '1',
+        ]
+        first, _ = self.execute('test-labels-a', 'bandit', common, self.data)
+        second, _ = self.execute('test-labels-b', 'bandit', common, changed_data)
+        self.assertEqual(first['selections'], second['selections'])
+        self.assertEqual(first['bandit_history'], second['bandit_history'])
 
 
 if __name__ == '__main__':
