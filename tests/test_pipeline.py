@@ -19,6 +19,7 @@ from query_strategies.core_set import CoreSet
 from query_strategies.badge_sampling import distance, init_centers
 from query_strategies.strategy import Strategy
 from vgg import VGG
+from models import ConsistentDropout
 
 
 torch.set_num_threads(1)
@@ -43,14 +44,14 @@ class PipelineTests(unittest.TestCase):
                 '--nStart', '6', '--nQuery', '4', '--nEnd', '15',
                 '--max-epochs', '1', '--seed', '7', '--nEmb', '8',
                 '--output', str(directory), '--path', str(self.root / 'data'), *extra]
-        with patch.object(run, 'get_dataset', return_value=data or self.data), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(run, 'get_dataset', return_value=data or self.data), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             run.main(argv)
         return torch.load(directory / 'checkpoint.pt', weights_only=False), directory
 
-    def test_four_methods_budget_epochs_and_shared_initial_pool(self):
+    def test_six_methods_budget_epochs_and_shared_initial_pool(self):
         initial = []
-        for alg in ('rand', 'entropy', 'coreset', 'badge'):
-            saved, directory = self.execute(alg, alg)
+        for alg in ('rand', 'entropy', 'coreset', 'badge', 'bald', 'batchbald'):
+            saved, directory = self.execute(alg, alg, ['--dropout', '0.5', '--n-drop', '4', '--joint-samples', '20'])
             initial.append(saved['selections'][0])
             self.assertEqual([row['labeled'] for row in saved['history']], [6, 10, 14, 15])
             self.assertTrue(all(row['epochs'] == 1 for row in saved['history']))
@@ -133,14 +134,14 @@ class PipelineTests(unittest.TestCase):
         self.execute('resnet', 'coreset', ['--data', 'CIFAR10', '--model', 'resnet', '--nEnd', '8'], (X, Y, X[:2], Y[:2]))
 
     def test_bald_probabilities_and_batchnorm(self):
-        saved, _ = self.execute('bald', 'bald', ['--dropout', '0.5', '--n-drop', '3', '--rounds', '1'])
+        saved, _ = self.execute('bald', 'bald', ['--dropout', '0.5', '--n-drop', '3', '--joint-samples', '12', '--rounds', '1'])
         self.assertEqual(saved['history'][-1]['labeled'], 10)
 
         class Tiny(nn.Module):
             def __init__(self):
                 super().__init__()
                 self.bn = nn.BatchNorm1d(4)
-                self.dropout = nn.Dropout(0.5)
+                self.dropout = ConsistentDropout(0.5)
                 self.linear = nn.Linear(4, 10)
 
             def forward(self, x):
@@ -155,7 +156,7 @@ class PipelineTests(unittest.TestCase):
         strategy.clf = strategy.net
         before = strategy.clf.bn.running_mean.clone()
         probs = strategy.predict_prob_dropout_split(X, Y, 3)
-        torch.testing.assert_close(probs.sum(-1), torch.ones(3, 8))
+        torch.testing.assert_close(probs.sum(-1), torch.ones(3, 8, dtype=probs.dtype))
         self.assertFalse(torch.equal(probs[0], probs[1]))
         self.assertTrue(torch.equal(before, strategy.clf.bn.running_mean))
         self.assertTrue(strategy.clf.training)

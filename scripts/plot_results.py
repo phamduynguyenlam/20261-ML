@@ -24,7 +24,8 @@ def main():
         config = json.loads(file.with_name('config.json').read_text())
         settings.append({key: config.get(key) for key in
                          ('data', 'did', 'model', 'nStart', 'nQuery', 'trunc',
-                          'nEmb', 'lr', 'aug', 'max_epochs', 'dropout')})
+                          'nEmb', 'lr', 'aug', 'max_epochs', 'dropout',
+                          'n_drop', 'joint_samples', 'rng_protocol')})
         frames.append(pd.read_csv(file))
     if any(setting != settings[0] for setting in settings[1:]):
         parser.error('Use a results directory with matching dataset/model/training settings')

@@ -10,25 +10,24 @@ from copy import deepcopy
 
 import numpy as np
 import torch
-from torch import nn
-import torch.nn.functional as F
 from torchvision import transforms
 from sklearn.preprocessing import LabelEncoder
 
 from dataset import get_dataset, get_handler
+from models import MLP, LinearModel
 import resnet
 import vgg
 from experiment import (seed_everything, validate_query, data_fingerprint,
-                        restore_rng, save_round, validate_resume)
+                        restore_rng, save_round, validate_resume, acquisition_rng)
 from query_strategies import (RandomSampling, BadgeSampling, BaselineSampling,
     LeastConfidence, MarginSampling, EntropySampling, CoreSet,
-    ActiveLearningByLearning, BaitSampling, BALDDropout)
+    ActiveLearningByLearning, BaitSampling, BALDDropout, BatchBALDSampling)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--alg', help='acquisition algorithm', default='rand',
-                        choices=['rand', 'entropy', 'coreset', 'badge', 'bald',
+                        choices=['rand', 'entropy', 'coreset', 'badge', 'bald', 'batchbald',
                                  'conf', 'marg', 'bait', 'baseline', 'albl'])
     parser.add_argument('--did', help='openML dataset index, if any', type=int, default=0)
     parser.add_argument('--lr', help='learning rate', type=float, default=1e-4)
@@ -51,7 +50,8 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, default=None)
     parser.add_argument('--resume', type=Path, default=None, help='trusted checkpoint.pt to resume')
     parser.add_argument('--dropout', type=float, default=0.0)
-    parser.add_argument('--n-drop', type=int, default=10)
+    parser.add_argument('--n-drop', type=int, default=20)
+    parser.add_argument('--joint-samples', type=int, default=1000)
     opts = parser.parse_args(argv)
     defaults = (500, 500, 5000) if opts.did == 0 and opts.data == 'CIFAR10' else (100, 100, 1000)
     for key, value in zip(('nStart', 'nQuery', 'nEnd'), defaults):
@@ -67,8 +67,10 @@ def main(argv=None):
         parser.error('Require did/seed >= 0, nEmb >= 1 and lr > 0')
     if not 0 <= opts.dropout < 1:
         parser.error('dropout must be in [0, 1)')
-    if opts.alg == 'bald' and (opts.dropout <= 0 or opts.n_drop < 2):
-        parser.error('BALD requires --dropout > 0 and --n-drop >= 2')
+    if opts.n_drop < 2 or opts.joint_samples < opts.n_drop or opts.joint_samples % opts.n_drop:
+        parser.error('Require n-drop >= 2, joint-samples >= n-drop and divisible by n-drop')
+    if opts.alg in ('bald', 'batchbald') and opts.dropout <= 0:
+        parser.error('BALD/BatchBALD require --dropout > 0')
     if opts.device == 'cuda' and not torch.cuda.is_available():
         parser.error('CUDA is unavailable; use --device cpu or auto')
     seed_everything(opts.seed)
@@ -182,6 +184,8 @@ def main(argv=None):
     args['lamb'] = opts.lamb
     args['device'] = opts.device
     args['n_classes'] = opts.nClasses
+    args['n_drop'] = opts.n_drop
+    args['joint_samples'] = opts.joint_samples
     if opts.max_epochs is not None:
         args['max_epochs'] = opts.max_epochs
     args['loader_tr_args']['num_workers'] = opts.workers
@@ -208,49 +212,16 @@ def main(argv=None):
     np.random.default_rng(opts.seed).shuffle(idxs_tmp)
     idxs_lb[idxs_tmp[:NUM_INIT_LB]] = True
 
-    # linear model class
-    class linMod(nn.Module):
-        def __init__(self, dim=28):
-            super(linMod, self).__init__()
-            self.dim = dim
-            self.lm = nn.Linear(dim, opts.nClasses)
-            self.dropout = nn.Dropout(opts.dropout)
-        def forward(self, x):
-            x = x.view(-1, self.dim)
-            out = self.lm(self.dropout(x))
-            return out, x
-        def get_embedding_dim(self):
-            return self.dim
-
-    # mlp model class
-    class mlpMod(nn.Module):
-        def __init__(self, dim, embSize=128, useNonLin=True):
-            super(mlpMod, self).__init__()
-            self.embSize = embSize
-            self.dim = int(np.prod(dim))
-            self.lm1 = nn.Linear(self.dim, embSize)
-            self.linear = nn.Linear(embSize, opts.nClasses, bias=False)
-            self.useNonLin = useNonLin
-            self.dropout = nn.Dropout(opts.dropout)
-        def forward(self, x):
-            x = x.view(-1, self.dim)
-            if self.useNonLin: emb = F.relu(self.lm1(x))
-            else: emb = self.lm1(x)
-            out = self.linear(self.dropout(emb))
-            return out, emb
-        def get_embedding_dim(self):
-            return self.embSize
-
     # load specified network
     if opts.model == 'mlp':
-        net = mlpMod(opts.dim, embSize=opts.nEmb)
+        net = MLP(opts.dim, emb_size=opts.nEmb, num_classes=opts.nClasses, dropout=opts.dropout)
     elif opts.model == 'resnet':
         net = resnet.ResNet(resnet.BasicBlock, [2, 2, 2, 2], num_classes=opts.nClasses, dropout=opts.dropout)
     elif opts.model == 'vgg':
         net = vgg.VGG('VGG16', num_classes=opts.nClasses, dropout=opts.dropout)
     elif opts.model == 'lin':
         dim = np.prod(list(X_tr.shape[1:]))
-        net = linMod(dim=dim)
+        net = LinearModel(dim, num_classes=opts.nClasses, dropout=opts.dropout)
     else:
         print('choose a valid model - mlp, resnet, or vgg', flush=True)
         raise ValueError
@@ -267,6 +238,8 @@ def main(argv=None):
         strategy = RandomSampling(X_tr, Y_tr, idxs_lb, net, handler, args)
     elif opts.alg == 'bald':
         strategy = BALDDropout(X_tr, Y_tr, idxs_lb, net, handler, args, n_drop=opts.n_drop)
+    elif opts.alg == 'batchbald':
+        strategy = BatchBALDSampling(X_tr, Y_tr, idxs_lb, net, handler, args)
     elif opts.alg == 'bait': # bait sampling
         strategy = BaitSampling(X_tr, Y_tr, idxs_lb, net, handler, args)
     elif opts.alg == 'conf': # confidence-based sampling
@@ -298,6 +271,7 @@ def main(argv=None):
 
     # Every checkpoint represents a completed train/evaluate round. Interruptions
     # inside a round restart that round from the preceding checkpoint.
+    opts.rng_protocol = 'isolated-acquisition-v1'
     config = {key: str(value) if isinstance(value, Path) else value
               for key, value in vars(opts).items()}
     output = opts.output or (opts.resume.parent if opts.resume else
@@ -338,7 +312,8 @@ def main(argv=None):
                 break
             sync_device()
             started = time.perf_counter()
-            q_idxs = validate_query(strategy.query(n), n, idxs_lb)
+            with acquisition_rng(opts.seed, rd):
+                q_idxs = validate_query(strategy.query(n), n, idxs_lb)
             sync_device()
             acquisition_seconds = time.perf_counter() - started
             idxs_lb[q_idxs] = True

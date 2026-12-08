@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import random
+from contextlib import contextmanager
 
 import numpy as np
 import torch
@@ -54,6 +55,17 @@ def restore_rng(state):
     torch.set_rng_state(state['torch'])
     if torch.cuda.is_available() and state['cuda'] is not None:
         torch.cuda.set_rng_state_all(state['cuda'])
+
+
+@contextmanager
+def acquisition_rng(seed, round_index):
+    """Reconstruct a stream per round without advancing the training RNG."""
+    training_state = rng_state()
+    try:
+        seed_everything((seed + 1000003 * round_index + 0xBA1D) % (2 ** 32))
+        yield
+    finally:
+        restore_rng(training_state)
 
 
 def write_results(directory, history):

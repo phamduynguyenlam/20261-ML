@@ -1,7 +1,8 @@
 # Thực nghiệm Active Learning
 
-So sánh Random (`rand`), Entropy (`entropy`), CoreSet (`coreset`) và BADGE
-(`badge`) trên cùng dữ liệu, tập nhãn ban đầu và seed.
+So sánh Random (`rand`), Entropy (`entropy`), CoreSet (`coreset`), BADGE
+(`badge`), BALD (`bald`) và BatchBALD (`batchbald`) trên cùng dữ liệu,
+model, cấu hình train, dropout và tập nhãn ban đầu theo seed.
 Mã nguồn phát triển từ [BADGE](https://github.com/JordanAsh/badge),
 [bài báo ICLR 2020](https://arxiv.org/abs/1906.03671).
 
@@ -35,9 +36,9 @@ CIFAR10 cũng được hỗ trợ. ResNet/VGG dùng ảnh 3 kênh 32×32 (CIFAR1
   ban đầu. `--dummy` được giữ để tương thích, không thay thế seed.
 - `--workers 0` mặc định chạy được trên Windows và notebook. `run.py` có main guard.
 
-## Bốn phương pháp, ba seed
+## Sáu phương pháp, ba seed
 
-Mặc định áp dụng cho cả `run.py` và `scripts/run_experiments.py`:
+Mặc định chung của `run.py` (có thể ghi đè từng tham số):
 
 | Dataset | Nhãn ban đầu (`nStart`) | Batch truy vấn (`nQuery`) | Tổng nhãn (`nEnd`) | Số lần lấy thêm nhãn |
 | --- | ---: | ---: | ---: | ---: |
@@ -48,12 +49,17 @@ Mặc định áp dụng cho cả `run.py` và `scripts/run_experiments.py`:
 dataset (10 lần train nếu tính cả vòng ban đầu). Có thể ghi đè từng tham số
 qua CLI. Batch truy vấn là số mẫu lấy thêm nhãn mỗi vòng.
 
-Chạy MNIST trước, rồi CIFAR10; kiểm tra thời gian thực tế trên máy trước khi chạy dài.
+Runner `scripts/run_experiments.py` mặc định thí nghiệm MNIST mới: MLP embedding
+128, 100 nhãn ban đầu, batch acquisition **20**, ngân sách **1000** nhãn,
+Adam lr **0.001**, **50** epoch/round và dropout **0.5 cho cả sáu phương pháp**.
+Đó là **45 lần acquisition, 46 lần train**, gồm vòng train ban đầu.
+Hai tham số riêng: `n_drop=20` posterior samples và `joint_samples=1000`
+joint entropy samples; chúng không phải acquisition batch size.
+Runner vẫn dùng 500/500/5000 cho CIFAR10 và tự chọn ResNet nếu không chỉ định model.
 
 ```sh
-python scripts/run_experiments.py --data MNIST --seeds 0 1 2 --max-epochs 10 --output results/mnist
-python scripts/run_experiments.py --data CIFAR10 --seeds 0 1 2 --max-epochs 10 --device cuda --output results/cifar10
-python scripts/plot_results.py results/mnist --output results/mnist.png
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms rand entropy coreset badge bald batchbald --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 1000 --nEmb 128 --lr 0.001 --max-epochs 50 --dropout 0.5 --n-drop 20 --joint-samples 1000 --output results/mnist_b20
+python scripts/plot_results.py results/mnist_b20 --output results/mnist_b20.png
 ```
 
 Giữ nguyên seed, truncation, dataset và cấu hình train giữa các phương pháp.
@@ -78,19 +84,45 @@ Giữ nguyên cấu hình gốc; có thể tăng `nEnd`/`rounds`. Resume từ v�
 gần nhất, khôi phục trọng số, nhãn và RNG. Nếu bị ngắt giữa vòng thì vòng đó chạy
 lại. Chỉ tải checkpoint tin cậy. Chạy mới cần thư mục khác nếu đã có checkpoint.
 Runner nhiều seed cũng nhận `--resume` để tiếp tục từng thí nghiệm.
+Các tham số `n_drop`, `joint_samples`, dropout và giao thức RNG mới được lưu
+trong config/checkpoint và kiểm tra khi resume. Checkpoint tạo trước khi tích hợp
+BatchBALD không tương thích giao thức RNG mới; dùng thư mục mới để chạy lại.
 
-## BALD và giới hạn
+## BatchBALD và MC dropout
 
-BALD đã có CLI và MC dropout, ví dụ:
+Lõi BatchBALD được vendored từ [BlackHC/batchbald_redux](https://github.com/BlackHC/batchbald_redux)
+tại commit `e56c2607ceafc312a99c32b521bdd2355e4716fe`. LICENSE, NOTICE, nguồn
+và các thay đổi nằm trong `batchbald/`. Lõi giữ exact joint entropy
+khi `C ** số_biến_đã_chọn <= joint_samples`, rồi chuyển sang sampled joint entropy.
+BatchBALD tối đa hóa joint mutual information theo greedy, không dùng top-k BALD.
 
-```sh
-python run.py --data MNIST --model mlp --alg bald --dropout 0.5 --n-drop 10 --seed 0 --nEnd 300 --max-epochs 2
+Lệnh chạy đầy đủ dưới đây là **một dòng**, dùng được trong PowerShell:
+
+```powershell
+python run.py --data MNIST --model mlp --alg batchbald --nStart 100 --nQuery 20 --nEnd 1000 --nEmb 128 --dropout 0.5 --n-drop 20 --joint-samples 1000 --lr 0.001 --max-epochs 50 --seed 0 --device auto --output results/mnist_batchbald_b20_budget1000_seed0
 ```
 
-MC inference chỉ bật dropout, giữ BatchNorm ở eval. Mặc định dropout bằng 0;
-BALD yêu cầu bật dropout rõ ràng. Khi so sánh với BALD, dùng cùng dropout cho
-các phương pháp khác. BatchBALD chưa triển khai. BAIT/k-DPP và các chiến lược
-phụ được giữ lại, chưa được kiểm chứng thực nghiệm dài như pipeline chính.
+Để chạy smoke một lần acquisition trên MNIST thật, thêm `--rounds 1 --trunc 1000`
+và dùng một thư mục output khác. Không tự chạy cả ba seed trước khi kiểm tra smoke.
+
+MLP/linear nằm trong `models.py`, trả `(logits, embedding)` và hỗ trợ
+`get_embedding_dim()`. `ConsistentDropout` dùng mask độc lập giữa các input khi
+train, tắt khi test và giữ một mask feature cho toàn bộ pool ở mỗi MC posterior
+sample. `mc_dropout` giữ BatchNorm ở eval và khôi phục mọi cờ training, xóa mask
+cache cả khi có exception.
+
+BALD và BatchBALD dùng chung `Strategy.predict_mc_log_probs(indices, n_mc)` với
+shape `[N,K,C]`, log_softmax float64, dummy labels và transform deterministic.
+Wrapper dropout cũ vẫn trả `[K,N,C]`. Đổi minibatch size không đổi posterior
+sample, ngoài sai số số học. RNG acquisition được tách theo seed/round và khôi
+phục RNG train bằng try/finally; tăng số MC samples không làm đổi RNG vòng train sau.
+
+`n_drop >= 2`, `joint_samples >= n_drop`, và `joint_samples` phải chia hết cho
+`n_drop`. Entropy dùng float64, bảo vệ `0 log 0`, báo lỗi NaN/Inf thay vì chuyển
+sang random. `--dropout` mặc định riêng của `run.py` vẫn bằng 0, nên phải bật
+dropout rõ ràng cho BALD/BatchBALD và giữ cùng giá trị ở mọi baseline.
+
+BAIT/k-DPP và các chiến lược phụ được giữ lại, chưa được kiểm chứng thực nghiệm dài.
 
 `scripts/plot_results.py` đọc CSV mới; `scripts/agg_results.py` phục vụ log cũ.
 CoreSet tính khoảng cách theo chunk để giảm RAM nhưng vẫn có chi phí lớn khi
@@ -102,6 +134,9 @@ pool/tập nhãn tăng. Chưa có kết quả thực nghiệm dài để kết l
 python -m unittest discover -s tests -v
 ```
 
-Các bài kiểm tra dùng dữ liệu tổng hợp nhỏ: train/query bốn phương pháp,
+Các bài kiểm tra dùng dữ liệu tổng hợp nhỏ: train/query sáu phương pháp,
 epoch/round/budget, batch trùng, seed chung, resume chính xác, FashionMNIST,
-embedding VGG, train ResNet và MC dropout/BatchNorm.
+embedding VGG, train ResNet và MC dropout/BatchNorm. BatchBALD batch 1 được đối
+chiếu BALD; greedy exact được so với liệt kê trực tiếp mọi nhãn; kiểm tra chuyển
+exact → sampled, batch 20 hữu hạn, xác suất 0, minibatch invariance, khôi phục
+context khi lỗi, RNG isolation và resume khớp selections/trọng số với chạy liền.

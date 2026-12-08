@@ -10,6 +10,7 @@ from copy import deepcopy
 import pdb
 import resnet
 from torch.distributions.categorical import Categorical
+from models import mc_dropout
 class Strategy:
     def __init__(self, X, Y, idxs_lb, net, handler, args):
         self.X = X
@@ -258,34 +259,46 @@ class Strategy:
         
         return probs
 
+    def predict_mc_log_probs(self, indices, n_mc):
+        """Return [N,K,C]; column k is the same posterior over the whole pool.
+
+        Acquisition never reads pool labels: handlers receive dummy targets.
+        The caller owns acquisition RNG isolation (the shared run.py loop).
+        """
+        indices = np.asarray(indices)
+        if indices.ndim != 1 or indices.dtype.kind not in 'iu':
+            raise ValueError('MC indices must be a one-dimensional integer array')
+        if (indices < 0).any() or (indices >= self.n_pool).any():
+            raise ValueError('MC index outside pool')
+        return self._predict_mc_log_probs(self.X[indices], n_mc)
+
+    def _predict_mc_log_probs(self, X, n_mc):
+        if n_mc < 2:
+            raise ValueError('MC dropout needs at least two posterior samples')
+        loader = DataLoader(self.handler(X, torch.zeros(len(X), dtype=torch.long),
+                            transform=self.args['transformTest']), shuffle=False,
+                            **self.args['loader_te_args'])
+        log_probs = torch.empty(len(X), n_mc, self.n_classes, dtype=torch.double)
+        with mc_dropout(self.clf) as next_sample, torch.no_grad():
+            for k in range(n_mc):
+                next_sample()
+                for x, _, local_indices in loader:
+                    logits, _ = self.clf(x.to(self.device))
+                    if logits.shape[1] != self.n_classes or not torch.isfinite(logits).all():
+                        raise FloatingPointError('Invalid logits during MC acquisition')
+                    values = F.log_softmax(logits.to(torch.double), dim=1)
+                    if not torch.isfinite(values).all():
+                        raise FloatingPointError('NaN/Inf in MC log probabilities')
+                    log_probs[local_indices, k] = values.cpu()
+        return log_probs
+
     def predict_prob_dropout(self, X, Y, n_drop):
+        # Y is accepted only for compatibility and never used for acquisition.
         return self.predict_prob_dropout_split(X, Y, n_drop).mean(0)
 
     def predict_prob_dropout_split(self, X, Y, n_drop):
-        if n_drop < 2:
-            raise ValueError('MC dropout needs at least two passes')
-        dropout_types = (nn.Dropout, nn.Dropout1d, nn.Dropout2d, nn.Dropout3d)
-        modules = list(self.clf.modules())
-        states = [m.training for m in modules]
-        drops = [m for m in modules if isinstance(m, dropout_types) and m.p > 0]
-        if not drops:
-            raise ValueError('MC dropout requires a model with nonzero dropout')
-        loader = DataLoader(self.handler(X, Y, transform=self.args['transformTest']),
-                            shuffle=False, **self.args['loader_te_args'])
-        probs = torch.zeros(n_drop, len(Y), self.n_classes)
-        try:
-            self.clf.eval()  # Keep BatchNorm statistics frozen during acquisition.
-            for m in drops:
-                m.train()
-            with torch.no_grad():
-                for i in range(n_drop):
-                    for x, _, idxs in loader:
-                        out, _ = self.clf(x.to(self.device))
-                        probs[i, idxs] = out.softmax(1).cpu()
-        finally:
-            for m, state in zip(modules, states):
-                m.training = state
-        return probs
+        # Legacy [K,N,C] API; BALD and BatchBALD use the shared [N,K,C] API.
+        return self._predict_mc_log_probs(X, n_drop).exp().permute(1, 0, 2)
 
     def get_embedding(self, X, Y, return_probs=False):
         loader_te = DataLoader(self.handler(X, Y, transform=self.args['transformTest']),

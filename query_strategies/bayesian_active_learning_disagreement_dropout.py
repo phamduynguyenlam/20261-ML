@@ -1,17 +1,22 @@
 import numpy as np
-import torch
+
 from .strategy import Strategy
+from batchbald.batchbald import get_bald_batch
+
 
 class BALDDropout(Strategy):
-	def __init__(self, X, Y, idxs_lb, net, handler, args, n_drop=10):
-		super(BALDDropout, self).__init__(X, Y, idxs_lb, net, handler, args)
-		self.n_drop = n_drop
+    def __init__(self, X, Y, idxs_lb, net, handler, args, n_drop=20):
+        super().__init__(X, Y, idxs_lb, net, handler, args)
+        if n_drop < 2:
+            raise ValueError('BALD requires n_drop >= 2')
+        self.n_drop = n_drop
 
-	def query(self, n):
-		idxs_unlabeled = np.arange(self.n_pool)[~self.idxs_lb]
-		probs = self.predict_prob_dropout_split(self.X[idxs_unlabeled], self.Y.numpy()[idxs_unlabeled], self.n_drop)
-		pb = probs.mean(0)
-		entropy1 = (-pb*torch.log(pb.clamp_min(1e-12))).sum(1)
-		entropy2 = (-probs*torch.log(probs.clamp_min(1e-12))).sum(2).mean(0)
-		U = entropy2 - entropy1
-		return idxs_unlabeled[U.sort()[1][:n].cpu().numpy()]
+    def query(self, n):
+        indices = np.flatnonzero(~self.idxs_lb)
+        if not 0 <= n <= len(indices):
+            raise ValueError('Invalid query size')
+        if n == 0:
+            return np.empty(0, dtype=np.int64)
+        log_probs = self.predict_mc_log_probs(indices, self.n_drop).to(self.device)
+        batch = get_bald_batch(log_probs, n)
+        return indices[np.asarray(batch.indices, dtype=np.int64)]
