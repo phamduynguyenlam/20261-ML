@@ -2,7 +2,12 @@ __pycache__/
 *.py[cod]
 .venv/
 data/
-results/
+results/*
+!results/**/
+results/**/*
+!results/**/
+!results/**/*.log
+results/**/batchbald_upstream/
 oml/
 *.pt
 *.pth
