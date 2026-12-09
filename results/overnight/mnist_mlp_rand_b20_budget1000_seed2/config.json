@@ -1,0 +1,32 @@
+{
+  "alg": "rand",
+  "did": 0,
+  "lr": 0.001,
+  "model": "mlp",
+  "path": "data",
+  "data": "MNIST",
+  "nQuery": 20,
+  "nStart": 100,
+  "nEnd": 1000,
+  "nEmb": 128,
+  "rounds": 0,
+  "trunc": 10000,
+  "aug": 0,
+  "dummy": 1,
+  "seed": 2,
+  "device": "auto",
+  "max_epochs": 50,
+  "workers": 0,
+  "output": "results\\overnight\\mnist_mlp_rand_b20_budget1000_seed2",
+  "resume": null,
+  "dropout": 0.5,
+  "n_drop": 20,
+  "joint_samples": 1000,
+  "lamb": 1,
+  "nClasses": 10,
+  "dim": [
+    28,
+    28
+  ],
+  "rng_protocol": "isolated-acquisition-v1"
+}
