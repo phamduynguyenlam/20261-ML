@@ -198,43 +198,90 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(saved['history'][-1]['labels_val'], 1, alg)
             self.assertEqual(saved['history'][-1]['labels_total'], 10, alg)
 
-    def test_bandit_two_round_resume_matches_continuous_run(self):
+    def test_acquisition_two_round_resume_matches_continuous_run(self):
         common = [
             '--nEnd', '14', '--val-per-round', '1', '--dropout', '0.5',
-            '--n-drop', '2', '--bandit-warmup', '1', '--bandit-updates', '2',
+            '--n-drop', '2',
         ]
         full, _ = self.execute(
-            'bandit-full', 'bandit', [*common, '--rounds', '2']
+            'acquisition-full', 'acquisition', [*common, '--rounds', '2']
         )
         first, directory = self.execute(
-            'bandit-resumed', 'bandit', [*common, '--rounds', '1']
+            'acquisition-resumed', 'acquisition', [*common, '--rounds', '1']
         )
         self.assertEqual(first['history'][-1]['round'], 1)
         resumed, resumed_directory = self.execute(
-            'bandit-resumed', 'bandit',
+            'acquisition-resumed', 'acquisition',
             [*common, '--rounds', '2', '--resume',
              str(directory / 'checkpoint.pt')],
         )
         self.assertEqual(full['selections'], resumed['selections'])
         self.assertEqual(full['pool_state']['validation_cursor'],
                          resumed['pool_state']['validation_cursor'])
-        self.assertEqual(full['bandit']['update_count'], 2)
-        self.assertEqual(resumed['bandit']['update_count'], 2)
-        self.assertEqual(len(full['bandit']['replay']), 2)
-        self.assertEqual(len(resumed['bandit']['replay']), 2)
-        details = full['bandit_history']
-        self.assertEqual([len(row['validation_indices']) for row in details], [1, 2])
+        self.assertEqual(full['acquisition']['update_count'], 2)
+        self.assertEqual(resumed['acquisition']['update_count'], 2)
+        details = full['acquisition_history']
+        self.assertEqual(len(details), 2)
         for expected, actual in zip(full['history'], resumed['history']):
-            self.assertEqual(expected['selected_arm'], actual['selected_arm'])
             self.assertEqual(expected['reward'], actual['reward'])
             self.assertEqual(expected['accuracy'], actual['accuracy'])
         for key, value in full['model'].items():
             self.assertTrue(torch.equal(value, resumed['model'][key]), key)
-        for key, value in full['bandit']['network'].items():
-            self.assertTrue(torch.equal(value, resumed['bandit']['network'][key]), key)
-        self.assertTrue((resumed_directory / 'bandit_history.json').exists())
+        for module in ('point_encoder', 'score_head'):
+            for key, value in full['acquisition'][module].items():
+                self.assertTrue(torch.equal(value, resumed['acquisition'][module][key]), key)
+        self.assertTrue((resumed_directory / 'acquisition_history.json').exists())
 
-    def test_test_labels_do_not_change_bandit_actions(self):
+    def test_acquisition_final_partial_batch_and_resume(self):
+        common = ['--nEnd', '11', '--val-per-round', '1', '--dropout', '0.5',
+                  '--n-drop', '2']
+        full, _ = self.execute('partial-full', 'acquisition', common)
+        _, directory = self.execute('partial-resume', 'acquisition', [*common, '--rounds', '1'])
+        resumed, _ = self.execute('partial-resume', 'acquisition',
+                                 [*common, '--resume', str(directory / 'checkpoint.pt')])
+        self.assertEqual([r['labels_total'] for r in full['history']], [6, 10, 11])
+        self.assertEqual([r['labels_val'] for r in full['history']], [0, 1, 1])
+        self.assertEqual(full['history'][-1]['labels_train'], 10)
+        self.assertIsNotNone(full['history'][-1]['reward'])
+        self.assertEqual(full['selections'], resumed['selections'])
+        for key in full['model']:
+            self.assertTrue(torch.equal(full['model'][key], resumed['model'][key]))
+        for module in ('point_encoder', 'score_head'):
+            for key, value in full['acquisition'][module].items():
+                self.assertTrue(torch.equal(value, resumed['acquisition'][module][key]))
+
+    def test_entire_acquisition_proposal_preserves_classifier_rng(self):
+        from acquisition_policy import AcquisitionPolicy
+        import random
+        common = ['--nEnd', '14', '--val-per-round', '1', '--dropout', '0.5', '--n-drop', '2']
+        reference, _ = self.execute('proposal-reference', 'acquisition', common)
+        original_sample = AcquisitionPolicy.sample
+        original_update = AcquisitionPolicy.update
+
+        def noise():
+            torch.rand(137)
+            np.random.rand(137)
+            random.random()
+            if torch.cuda.is_available():
+                torch.rand(137, device='cuda')
+        def noisy_sample(policy, *args, **kwargs):
+            result = original_sample(policy, *args, **kwargs)
+            noise()
+            return result
+
+        def noisy_update(policy, *args, **kwargs):
+            result = original_update(policy, *args, **kwargs)
+            noise()
+            return result
+
+        with patch.object(AcquisitionPolicy, 'sample', noisy_sample), patch.object(AcquisitionPolicy, 'update', noisy_update):
+            noisy, _ = self.execute('proposal-noisy', 'acquisition', common)
+        self.assertEqual(reference['selections'], noisy['selections'])
+        self.assertEqual(reference['history'][-1]['reward'], noisy['history'][-1]['reward'])
+        for key in reference['model']:
+            self.assertTrue(torch.equal(reference['model'][key], noisy['model'][key]), key)
+
+    def test_test_labels_do_not_change_acquisition_actions(self):
         test_x, test_y = self.data[2], self.data[3]
         changed_data = (self.data[0], self.data[1], test_x,
                         test_y.roll(1))
@@ -242,10 +289,24 @@ class PipelineTests(unittest.TestCase):
             '--nEnd', '10', '--val-per-round', '1', '--dropout', '0.5',
             '--n-drop', '2', '--rounds', '1',
         ]
-        first, _ = self.execute('test-labels-a', 'bandit', common, self.data)
-        second, _ = self.execute('test-labels-b', 'bandit', common, changed_data)
+        first, _ = self.execute('test-labels-a', 'acquisition', common, self.data)
+        second, _ = self.execute('test-labels-b', 'acquisition', common, changed_data)
         self.assertEqual(first['selections'], second['selections'])
-        self.assertEqual(first['bandit_history'], second['bandit_history'])
+        def without_times(history):
+            return [{k: v for k, v in row.items() if not k.endswith('_seconds')} for row in history]
+        self.assertEqual(without_times(first['acquisition_history']), without_times(second['acquisition_history']))
+
+    def test_acquisition_tiny_last_budget_and_exhausted_training_pool(self):
+        common = ['--val-per-round', '1', '--dropout', '0.5', '--n-drop', '2']
+        tiny, _ = self.execute('tiny-acquisition', 'acquisition', [*common, '--nEnd', '7'])
+        self.assertEqual(tiny['history'][-1]['labels_total'], 7)
+        self.assertIsNone(tiny['history'][-1]['reward'])
+        self.assertEqual(tiny['acquisition']['update_count'], 0)
+        exhausted, _ = self.execute('exhausted-acquisition', 'acquisition',
+                                    [*common, '--nStart', '19', '--nEnd', '24'])
+        self.assertEqual(exhausted['history'][-1]['labels_total'], 24)
+        self.assertEqual(exhausted['history'][-1]['labels_train'], 19)
+        self.assertEqual(exhausted['history'][-1]['labels_val'], 5)
 
 
 if __name__ == '__main__':

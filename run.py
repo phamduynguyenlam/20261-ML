@@ -14,7 +14,7 @@ import torch.nn.functional as F
 from torchvision import transforms
 from sklearn.preprocessing import LabelEncoder
 
-from bandit import RewardBandit
+from acquisition_policy import AcquisitionPolicy
 from dataset import get_dataset, get_handler
 from models import MLP, LinearModel
 from pool_state import PoolState
@@ -25,14 +25,14 @@ from experiment import (seed_everything, validate_query, data_fingerprint,
 from query_strategies import (RandomSampling, BadgeSampling, BaselineSampling,
     LeastConfidence, MarginSampling, EntropySampling, CoreSet,
     ActiveLearningByLearning, BaitSampling, BALDDropout, BatchBALDSampling)
-from query_strategies.contextual_bandit import ContextualBanditStrategy
+from query_strategies.neural_acquisition import NeuralAcquisitionStrategy
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--alg', help='acquisition algorithm', default='rand',
                         choices=['rand', 'entropy', 'coreset', 'badge', 'bald', 'batchbald',
-                                 'conf', 'marg', 'bait', 'baseline', 'albl', 'bandit'])
+                                 'conf', 'marg', 'bait', 'baseline', 'albl', 'acquisition'])
     parser.add_argument('--did', help='openML dataset index, if any', type=int, default=0)
     parser.add_argument('--lr', help='learning rate', type=float, default=1e-4)
     parser.add_argument('--model', choices=['mlp', 'resnet', 'vgg', 'lin'], default='mlp')
@@ -56,15 +56,18 @@ def main(argv=None):
     parser.add_argument('--dropout', type=float, default=0.0)
     parser.add_argument('--n-drop', type=int, default=20)
     parser.add_argument('--joint-samples', type=int, default=1000)
-    parser.add_argument('--val-per-round', type=int, default=0,
-                        help='validation labels opened each round; included in nQuery/nEnd')
-    parser.add_argument('--bandit-hidden', type=int, default=32)
-    parser.add_argument('--bandit-lr', type=float, default=0.001)
-    parser.add_argument('--bandit-epsilon', type=float, default=0.2)
-    parser.add_argument('--bandit-warmup', type=int, default=5)
-    parser.add_argument('--bandit-updates', type=int, default=10)
+    parser.add_argument('--val-per-round', type=int, default=None,
+                        help='validation labels per round, included in budget (acquisition: 2, others: 0)')
+    parser.add_argument('--acq-hidden', type=int, default=32)
+    parser.add_argument('--acq-lr', type=float, default=0.001)
+    parser.add_argument('--acq-temperature', type=float, default=1.0)
+    parser.add_argument('--acq-baseline-decay', type=float, default=0.9)
     opts = parser.parse_args(argv)
     defaults = (500, 500, 5000) if opts.did == 0 and opts.data == 'CIFAR10' else (100, 100, 1000)
+    if opts.alg == 'acquisition' and opts.did == 0 and opts.data == 'MNIST':
+        defaults = (100, 20, 1000)
+    if opts.val_per_round is None:
+        opts.val_per_round = 2 if opts.alg == 'acquisition' else 0
     for key, value in zip(('nStart', 'nQuery', 'nEnd'), defaults):
         if getattr(opts, key) is None:
             setattr(opts, key, value)
@@ -84,15 +87,13 @@ def main(argv=None):
         parser.error('Require n-drop >= 2, joint-samples >= n-drop and divisible by n-drop')
     if opts.alg in ('bald', 'batchbald') and opts.dropout <= 0:
         parser.error('BALD/BatchBALD require --dropout > 0')
-    if opts.alg == 'bandit':
-        if opts.val_per_round < 1:
-            parser.error('bandit requires --val-per-round > 0')
-        if opts.dropout <= 0:
-            parser.error('bandit requires --dropout > 0 for BALD proposals')
-        if (opts.bandit_hidden < 1 or opts.bandit_lr <= 0
-                or not 0 <= opts.bandit_epsilon <= 1
-                or opts.bandit_warmup < 0 or opts.bandit_updates < 1):
-            parser.error('Invalid bandit hidden/lr/epsilon/warmup/update settings')
+    if opts.alg == 'acquisition':
+        if opts.val_per_round < 1 or opts.dropout <= 0:
+            parser.error('acquisition requires --val-per-round > 0 and --dropout > 0')
+    if (opts.acq_hidden < 1 or not math.isfinite(opts.acq_lr) or opts.acq_lr <= 0
+            or not math.isfinite(opts.acq_temperature) or opts.acq_temperature <= 0
+            or not 0 <= opts.acq_baseline_decay < 1):
+        parser.error('Invalid acquisition hidden/lr/temperature/baseline-decay')
     if opts.device == 'cuda' and not torch.cuda.is_available():
         parser.error('CUDA is unavailable; use --device cpu or auto')
     seed_everything(opts.seed)
@@ -298,8 +299,8 @@ def main(argv=None):
         albl_list = [LeastConfidence(X_pool, Y_pool, idxs_lb, net, handler, args),
             CoreSet(X_pool, Y_pool, idxs_lb, net, handler, args)]
         strategy = ActiveLearningByLearning(X_pool, Y_pool, idxs_lb, net, handler, args, strategy_list=albl_list, delta=0.1)
-    elif opts.alg == 'bandit':
-        strategy = ContextualBanditStrategy(X_pool, Y_pool, idxs_lb, net, handler, args)
+    elif opts.alg == 'acquisition':
+        strategy = NeuralAcquisitionStrategy(X_pool, Y_pool, idxs_lb, net, handler, args)
     else:
         print('choose a valid acquisition function', flush=True)
         raise ValueError
@@ -311,9 +312,10 @@ def main(argv=None):
 
     if type(X_te) == torch.Tensor: X_te = X_te.numpy()
 
-    # Every checkpoint represents a completed train/evaluate round. Interruptions
-    # inside a round restart that round from the preceding checkpoint.
+    # Checkpoints contain completed rounds only, without feature caches or graphs.
     opts.rng_protocol = 'isolated-acquisition-v1'
+    if opts.alg == 'acquisition':
+        opts.acquisition_version = AcquisitionPolicy.VERSION
     config = {key: str(value) if isinstance(value, Path) else value
               for key, value in vars(opts).items()}
     output = opts.output or (opts.resume.parent if opts.resume else
@@ -321,24 +323,20 @@ def main(argv=None):
     output.mkdir(parents=True, exist_ok=True)
     fingerprint = data_fingerprint(X_tr, Y_tr, X_te, Y_te)
     history = []
-    if pool_state is None:
-        selections = [np.flatnonzero(idxs_lb).tolist()]
-    else:
-        selections = [pool_state.initial_train_original_indices.tolist()]
+    selections = ([np.flatnonzero(idxs_lb).tolist()] if pool_state is None else
+                  [pool_state.initial_train_original_indices.tolist()])
     start_round = 0
     latest_val_ce = None
-    bandit = None
-    bandit_history = None
-    if opts.alg == 'bandit':
-        with acquisition_rng(opts.seed, 0xBADA):
-            bandit = RewardBandit(
-                ContextualBanditStrategy.FEATURE_DIM, strategy.device,
-                hidden=opts.bandit_hidden, learning_rate=opts.bandit_lr,
-                epsilon=opts.bandit_epsilon, updates=opts.bandit_updates,
-            )
-        bandit_history = []
+    policy = None
+    acquisition_history = None
+    if opts.alg == 'acquisition':
+        with acquisition_rng(opts.seed, 0xAC01):
+            policy = AcquisitionPolicy(strategy.point_feature_dim, strategy.device,
+                                       hidden=opts.acq_hidden, learning_rate=opts.acq_lr,
+                                       temperature=opts.acq_temperature,
+                                       baseline_decay=opts.acq_baseline_decay)
+        acquisition_history = []
     if opts.resume:
-        # Only load a checkpoint produced by this program from a trusted source.
         saved = torch.load(opts.resume, map_location='cpu', weights_only=False)
         validate_resume(saved, config, fingerprint)
         if pool_state is not None:
@@ -347,37 +345,24 @@ def main(argv=None):
             pool_state.load_state_dict(saved['pool_state'])
             if not np.array_equal(saved['labeled'], pool_state.train_mask):
                 raise ValueError('Checkpoint training mask differs from pool state')
-            idxs_lb = pool_state.train_mask
         idxs_lb = saved['labeled'] if pool_state is None else pool_state.train_mask
         strategy.update(idxs_lb)
         strategy.clf = deepcopy(net).to(strategy.device)
         strategy.clf.load_state_dict(saved['model'])
         history, selections = saved['history'], saved['selections']
-        for row in history:
-            row.setdefault('labels_train', row['labeled'])
-            row.setdefault('labels_val', 0)
-            row.setdefault('labels_total', row['labeled'])
-            row.setdefault('val_ce_before', None)
-            row.setdefault('val_ce_after', None)
-            row.setdefault('reward', None)
-            row.setdefault('selected_arm', None)
-            row.setdefault('predicted_reward', None)
-            row.setdefault('exploration', None)
-            row.setdefault('proposal_seconds', 0.0)
-            row.setdefault('bandit_update_seconds', 0.0)
         start_round = history[-1]['round'] + 1
         labels_total = pool_state.labels_total if pool_state is not None else int(idxs_lb.sum())
         if budget < labels_total or NUM_ROUND < history[-1]['round']:
             parser.error('Resume budget/round limit is below the completed experiment')
-        if bandit is not None:
-            if saved.get('bandit') is None:
-                raise ValueError('Resume checkpoint is missing bandit state')
-            bandit.load_state_dict(saved['bandit'])
-            bandit_history = saved.get('bandit_history') or []
+        if policy is not None:
+            if saved.get('acquisition') is None:
+                raise ValueError('Resume checkpoint is missing acquisition policy state')
+            policy.load_state_dict(saved['acquisition'])
+            acquisition_history = saved.get('acquisition_history') or []
         latest_val_ce = history[-1].get('val_ce_after')
         restore_rng(saved['rng'])
         save_round(output, strategy, config, fingerprint, history, selections,
-                   pool_state, bandit, bandit_history)
+                   pool_state, policy, acquisition_history)
     elif (output / 'checkpoint.pt').exists():
         parser.error('Output already has a checkpoint: use --resume or a new --output')
     (output / 'config.json').write_text(json.dumps(config, indent=2), encoding='utf-8')
@@ -401,17 +386,9 @@ def main(argv=None):
         return float(loss.detach().cpu())
 
     for rd in range(start_round, NUM_ROUND + 1):
-        acquisition_seconds = 0.0
-        proposal_seconds = 0.0
-        bandit_update_seconds = 0.0
-        val_ce_before = None
-        val_ce_after = None
-        reward = None
-        selected_arm = None
-        predicted_reward = None
-        exploration = None
-        selected_features = None
-        candidate_details = None
+        acquisition_seconds = feature_seconds = sampling_seconds = policy_update_seconds = 0.0
+        val_ce_before = val_ce_after = reward = None
+        snapshot = trajectory = update_metrics = None
         selected_original_indices = np.empty(0, dtype=np.int64)
         if rd > 0:
             sync_device()
@@ -426,79 +403,64 @@ def main(argv=None):
                 selections.append(q_idxs.tolist())
                 strategy.update(idxs_lb)
             else:
-                remaining_budget = budget - pool_state.labels_total
-                round_total = min(
-                    NUM_QUERY, remaining_budget,
-                    pool_state.train_remaining + pool_state.validation_remaining,
-                )
+                round_total = min(NUM_QUERY, budget - pool_state.labels_total,
+                                  pool_state.train_remaining + pool_state.validation_remaining)
                 if round_total <= 0:
                     break
                 train_quota = NUM_QUERY - opts.val_per_round
                 n_train = min(train_quota, round_total, pool_state.train_remaining)
-                n_val = min(opts.val_per_round, round_total - n_train,
-                            pool_state.validation_remaining)
+                n_val = min(opts.val_per_round, round_total - n_train, pool_state.validation_remaining)
                 remainder = round_total - n_train - n_val
                 extra_train = min(remainder, pool_state.train_remaining - n_train)
                 n_train += extra_train
                 remainder -= extra_train
                 n_val += min(remainder, pool_state.validation_remaining - n_val)
-                if opts.alg == 'bandit' and (n_train == 0 or n_val == 0):
-                    break
-
                 if n_train:
-                    if opts.alg == 'bandit':
-                        proposal_started = time.perf_counter()
-                        candidates, candidate_features, candidate_details = strategy.propose(
-                            n_train, opts.seed, rd, budget,
-                            pool_state.labels_train, pool_state.labels_val, latest_val_ce,
-                        )
-                        proposal_seconds = time.perf_counter() - proposal_started
-                        decision = bandit.select(
-                            candidate_features, rd, opts.seed, opts.bandit_warmup
-                        )
-                        action = decision['action']
-                        selected_arm = strategy.ARM_NAMES[action]
-                        predicted_reward = decision['predicted_reward']
-                        exploration = decision['exploration']
-                        selected_features = candidate_features[action].copy()
-                        q_idxs = validate_query(candidates[selected_arm], n_train, idxs_lb)
-                    else:
-                        with acquisition_rng(opts.seed, rd):
+                    with acquisition_rng(opts.seed, rd):
+                        if policy is not None:
+                            feature_started = time.perf_counter()
+                            snapshot = strategy.build_detached_features(
+                                budget, pool_state.labels_train, pool_state.labels_val, latest_val_ce)
+                            sync_device()
+                            feature_seconds = time.perf_counter() - feature_started
+                            sampling_started = time.perf_counter()
+                            trajectory = policy.sample(snapshot, n_train)
+                            sync_device()
+                            sampling_seconds = time.perf_counter() - sampling_started
+                            q_idxs = validate_query(trajectory.indices, n_train, idxs_lb)
+                        else:
                             q_idxs = validate_query(strategy.query(n_train), n_train, idxs_lb)
                 else:
                     q_idxs = np.empty(0, dtype=np.int64)
-
+                # Same cumulative validation V is used before and after training.
                 pool_state.reveal_next_validation(n_val)
-                val_ce_before = validation_cross_entropy(
-                    pool_state.validation_original_indices
-                )
+                val_ce_before = validation_cross_entropy(pool_state.validation_original_indices)
                 selected_original_indices = pool_state.reveal_training(q_idxs)
                 idxs_lb = pool_state.train_mask
                 selections.append(selected_original_indices.tolist())
                 strategy.update(idxs_lb)
-
             sync_device()
             acquisition_seconds = time.perf_counter() - started
 
         sync_device()
         started = time.perf_counter()
-        strategy.train(verbose=False)
+        strategy.train(reset=True, verbose=False)
         sync_device()
         train_seconds = time.perf_counter() - started
-
         if pool_state is not None and rd > 0:
             val_ce_after = validation_cross_entropy(pool_state.validation_original_indices)
             if val_ce_before is not None and val_ce_after is not None:
                 reward = val_ce_before - val_ce_after
                 if not math.isfinite(reward):
-                    raise FloatingPointError('Non-finite observed validation reward')
+                    raise FloatingPointError('Non-finite validation reward')
                 latest_val_ce = val_ce_after
-                if bandit is not None:
-                    bandit.observe(selected_features, reward)
-                    bandit_update_seconds, _ = bandit.update_if_ready(
-                        rd, opts.bandit_warmup, opts.seed
-                    )
-
+                if policy is not None and trajectory is not None:
+                    sync_device()
+                    update_started = time.perf_counter()
+                    with acquisition_rng(opts.seed, rd * 16 + 11):
+                        update_metrics = policy.update(snapshot, trajectory, reward)
+                    sync_device()
+                    policy_update_seconds = time.perf_counter() - update_started
         started = time.perf_counter()
         predictions = strategy.predict(X_te, Y_te)
         sync_device()
@@ -507,46 +469,27 @@ def main(argv=None):
         labels_train = pool_state.labels_train if pool_state is not None else int(idxs_lb.sum())
         labels_val = pool_state.labels_val if pool_state is not None else 0
         labels_total = labels_train + labels_val
-        history.append(dict(
-            round=rd, labeled=labels_train, labels_train=labels_train,
-            labels_val=labels_val, labels_total=labels_total, accuracy=accuracy,
-            acquisition_seconds=acquisition_seconds, train_seconds=train_seconds,
-            evaluate_seconds=evaluate_seconds, epochs=strategy.epochs_trained,
-            seed=opts.seed, alg=opts.alg, val_ce_before=val_ce_before,
-            val_ce_after=val_ce_after, reward=reward, selected_arm=selected_arm,
-            predicted_reward=predicted_reward, exploration=exploration,
-            proposal_seconds=proposal_seconds,
-            bandit_update_seconds=bandit_update_seconds,
-        ))
-        if bandit is not None and rd > 0:
-            bandit_history.append({
-                'round': rd,
-                'selected_arm': selected_arm,
-                'selected_indices': selected_original_indices.tolist(),
-                'predicted_reward': predicted_reward,
-                'candidate_scores': {
-                    name: float(score)
-                    for name, score in zip(strategy.ARM_NAMES, decision['scores'])
-                },
-                'candidate_features': {
-                    name: candidate_features[index].astype(float).tolist()
-                    for index, name in enumerate(strategy.ARM_NAMES)
-                },
-                'candidate_feature_components': candidate_details,
-                'candidate_indices': {
-                    name: pool_state.train_original_indices[candidates[name]].tolist()
-                    for name in strategy.ARM_NAMES
-                },
-                'validation_indices': pool_state.validation_original_indices.tolist(),
-                'exploration': exploration,
-                'warmup': decision['warmup'],
-                'tie_break': decision['tie_break'],
-                'val_ce_before': val_ce_before,
-                'val_ce_after': val_ce_after,
-                'reward': reward,
-            })
+        history.append(dict(round=rd, labeled=labels_train, labels_train=labels_train,
+                            labels_val=labels_val, labels_total=labels_total, accuracy=accuracy,
+                            acquisition_seconds=acquisition_seconds, train_seconds=train_seconds,
+                            evaluate_seconds=evaluate_seconds, epochs=strategy.epochs_trained,
+                            seed=opts.seed, alg=opts.alg, val_ce_before=val_ce_before,
+                            val_ce_after=val_ce_after, reward=reward, feature_seconds=feature_seconds,
+                            sampling_seconds=sampling_seconds, policy_update_seconds=policy_update_seconds))
+        if policy is not None and rd > 0:
+            metrics = dict(reward=reward, baseline_before=policy.baseline, baseline_after=policy.baseline,
+                           advantage=None, trajectory_log_probability=(float(trajectory.log_probs.sum())
+                               if trajectory is not None else None), policy_loss=None, gradient_norm=None)
+            if update_metrics is not None:
+                metrics.update(update_metrics)
+            acquisition_history.append(dict(round=rd, selected_indices=selected_original_indices.tolist(),
+                                            **metrics, feature_seconds=feature_seconds,
+                                            sampling_seconds=sampling_seconds,
+                                            policy_update_seconds=policy_update_seconds))
+        # Release snapshots/graphs; checkpoints contain no pool feature tensors.
+        snapshot = trajectory = None
         save_round(output, strategy, config, fingerprint, history, selections,
-                   pool_state, bandit, bandit_history)
+                   pool_state, policy, acquisition_history)
         print(f'{labels_total}\ttrain={labels_train} val={labels_val}'
               f'\ttesting accuracy {accuracy:.6f}', flush=True)
         gc.collect()

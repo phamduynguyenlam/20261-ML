@@ -72,14 +72,14 @@ def write_results(directory, history):
     target = Path(directory) / 'metrics.csv'
     temporary = target.with_suffix('.csv.tmp')
     with temporary.open('w', newline='', encoding='utf-8') as stream:
-        writer = csv.DictWriter(stream, fieldnames=list(history[0]))
+        writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(key for row in history for key in row)))
         writer.writeheader()
         writer.writerows(history)
     temporary.replace(target)
 
 
 def save_round(directory, strategy, config, fingerprint, history, selections,
-               pool_state=None, bandit=None, bandit_history=None):
+               pool_state=None, acquisition=None, acquisition_history=None):
     target = Path(directory) / 'checkpoint.pt'
     temporary = target.with_suffix('.pt.tmp')
     checkpoint = {
@@ -91,8 +91,8 @@ def save_round(directory, strategy, config, fingerprint, history, selections,
         'selections': selections,
         'rng': rng_state(),
         'pool_state': pool_state.state_dict() if pool_state is not None else None,
-        'bandit': bandit.state_dict() if bandit is not None else None,
-        'bandit_history': bandit_history,
+        'acquisition': acquisition.state_dict() if acquisition is not None else None,
+        'acquisition_history': acquisition_history,
     }
     torch.save(checkpoint, temporary)
     temporary.replace(target)
@@ -101,23 +101,19 @@ def save_round(directory, strategy, config, fingerprint, history, selections,
     temporary = selection_path.with_suffix('.json.tmp')
     temporary.write_text(json.dumps(selections, indent=2), encoding='utf-8')
     temporary.replace(selection_path)
-    if bandit_history is not None:
-        history_path = Path(directory) / 'bandit_history.json'
+    if acquisition_history is not None:
+        history_path = Path(directory) / 'acquisition_history.json'
         temporary = history_path.with_suffix('.json.tmp')
-        temporary.write_text(json.dumps(bandit_history, indent=2), encoding='utf-8')
+        temporary.write_text(json.dumps(acquisition_history, indent=2), encoding='utf-8')
         temporary.replace(history_path)
 
 
 def validate_resume(saved, config, fingerprint):
     mutable = {'resume', 'output', 'path', 'rounds', 'nEnd', 'device'}
-    legacy_defaults = {
-        'val_per_round': 0,
-        'bandit_hidden': 32,
-        'bandit_lr': 0.001,
-        'bandit_epsilon': 0.2,
-        'bandit_warmup': 5,
-        'bandit_updates': 10,
-    }
+    if saved.get('bandit') is not None or saved.get('config', {}).get('alg') == 'bandit':
+        raise ValueError('Legacy bandit checkpoint is incompatible with neural acquisition; start a new run')
+    legacy_defaults = {'val_per_round': 0, 'acq_hidden': 32, 'acq_lr': 0.001,
+                       'acq_temperature': 1.0, 'acq_baseline_decay': 0.9}
     changes = [
         key for key in config
         if key not in mutable

@@ -28,8 +28,7 @@ def main():
                          ('data', 'did', 'model', 'nStart', 'nQuery', 'trunc',
                           'nEmb', 'lr', 'aug', 'max_epochs', 'dropout',
                           'n_drop', 'joint_samples', 'rng_protocol',
-                          'val_per_round', 'bandit_hidden', 'bandit_lr',
-                          'bandit_epsilon', 'bandit_warmup', 'bandit_updates')})
+                          'val_per_round')})
         frames.append(pd.read_csv(file))
     if any(setting != settings[0] for setting in settings[1:]):
         parser.error('Use a results directory with matching dataset/model/training settings')
