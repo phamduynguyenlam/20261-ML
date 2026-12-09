@@ -1,4 +1,4 @@
-# Active Learning: neural acquisition policy và baseline
+# Active Learning
 
 So sánh `acquisition` (policy học online bằng REINFORCE) với các baseline độc lập
 `rand`, `entropy`, `bald`, `badge`, `coreset`, `batchbald`.
