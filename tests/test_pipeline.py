@@ -388,6 +388,26 @@ class PipelineTests(unittest.TestCase):
         command = subprocess_run.call_args.args[0]
         self.assertEqual(command[command.index('--aug') + 1], '1')
         self.assertEqual(command[command.index('--val-per-round') + 1], '0')
+        self.assertEqual(command[command.index('--trunc') + 1], '10000')
+
+    def test_default_truncation_limits_dataset_to_10000(self):
+        data = (
+            np.zeros((10001, 28, 28), dtype=np.uint8),
+            torch.arange(10001) % 10,
+            np.zeros((2, 28, 28), dtype=np.uint8),
+            torch.tensor([0, 1]),
+        )
+        output = self.root / 'default-trunc'
+        stdout = io.StringIO()
+        argv = [
+            '--alg', 'rand', '--data', 'MNIST', '--device', 'cpu',
+            '--nStart', '6', '--nQuery', '1', '--nEnd', '6',
+            '--max-epochs', '1', '--seed', '7', '--nEmb', '8',
+            '--output', str(output), '--path', str(self.root / 'data'),
+        ]
+        with patch.object(run, 'get_dataset', return_value=data), contextlib.redirect_stdout(stdout):
+            run.main(argv)
+        self.assertIn('number of unlabeled train pool: 9994', stdout.getvalue())
 
 
 if __name__ == '__main__':

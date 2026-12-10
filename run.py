@@ -44,7 +44,7 @@ def main(argv=None):
     parser.add_argument('--nEnd', help='total label budget, including validation labels when enabled', type=int, default=None)
     parser.add_argument('--nEmb', help='number of embedding dims (mlp)', type=int, default=128)
     parser.add_argument('--rounds', help='acquisition rounds after initial training (0 uses nEnd budget)', type=int, default=0)
-    parser.add_argument('--trunc', help='dataset truncation (-1 is no truncation)', type=int, default=-1)
+    parser.add_argument('--trunc', help='dataset truncation (-1 disables truncation)', type=int, default=10000)
     parser.add_argument('--aug', help='do augmentation (for cifar)', type=int, default=0)
     parser.add_argument('--dummy', help='dummy input for indexing replicates', type=int, default=1)
     parser.add_argument('--seed', type=int, default=0)

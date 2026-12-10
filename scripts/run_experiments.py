@@ -23,7 +23,7 @@ def main():
     parser.add_argument('--n-drop', type=int, default=20)
     parser.add_argument('--joint-samples', type=int, default=1000)
     parser.add_argument('--max-epochs', type=int, default=50)
-    parser.add_argument('--trunc', type=int, default=-1)
+    parser.add_argument('--trunc', type=int, default=10000)
     parser.add_argument('--nStart', type=int, default=None)
     parser.add_argument('--nQuery', type=int, default=None)
     parser.add_argument('--nEnd', type=int, default=None)

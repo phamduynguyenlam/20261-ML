@@ -85,6 +85,13 @@ augmentation với các thí nghiệm baseline hiện tại:
 python scripts/run_experiments.py --data CIFAR10 --algorithms ocil --seeds 0 1 2 --val-per-round 0 --output results/cifar10_ocil
 ```
 
+Chạy OCIL trên MNIST với ba seed, batch query 20, ngân sách 1000 nhãn và pool
+train giới hạn 10000 mẫu:
+
+```powershell
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms ocil --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 1000 --val-per-round 0 --max-epochs 50 --trunc 10000 --output results/mnist_ocil_trunc10000
+```
+
 ## Ngân sách và chia pool
 
 MNIST acquisition mặc định `nStart=100`, `nQuery=20`, `val-per-round=2`, `nEnd=1000`.
@@ -136,6 +143,7 @@ Runner truyền cùng cấu hình cho mọi phương pháp; chỉ chạy nhiều
 python scripts/run_experiments.py --data MNIST --model mlp --algorithms rand entropy bald badge coreset batchbald acquisition --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 1000 --val-per-round 2 --nEmb 128 --dropout 0.5 --lr 0.001 --max-epochs 50 --trunc 10000 --output results/mnist_comparable_acquisition
 ```
 
+`--trunc` mặc định là 10000; truyền `--trunc -1` để không giới hạn pool train.
 CLI chung vẫn cho dataset/budget khác. Mặc định run.py cho baseline MNIST không
 truyền tham số là 100/100/1000, không validation; CIFAR10 là 500/500/5000.
 Vì vậy dùng runner hoặc truyền đầy đủ protocol trên khi so với acquisition.
