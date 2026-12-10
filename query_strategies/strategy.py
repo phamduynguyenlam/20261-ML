@@ -297,7 +297,7 @@ class Strategy:
         return self.predict_prob_dropout_split(X, Y, n_drop).mean(0)
 
     def predict_prob_dropout_split(self, X, Y, n_drop):
-        # Legacy [K,N,C] API; BALD and BatchBALD use the shared [N,K,C] API.
+        # Legacy [K,N,C] API; BALD uses the shared [N,K,C] API.
         return self._predict_mc_log_probs(X, n_drop).exp().permute(1, 0, 2)
 
     def get_embedding(self, X, Y, return_probs=False):

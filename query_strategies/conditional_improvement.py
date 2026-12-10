@@ -76,7 +76,7 @@ class ConditionalImprovementStrategy(Strategy):
         probabilities = probabilities.detach().float()
         if (not torch.isfinite(embeddings).all()
                 or not torch.isfinite(probabilities).all()):
-            raise FloatingPointError('Non-finite classifier features for OCIL')
+            raise FloatingPointError('Non-finite classifier features for DECAL')
 
         candidate_indices = torch.as_tensor(indices, dtype=torch.long)
         candidate_embeddings = embeddings[candidate_indices]
@@ -110,7 +110,7 @@ class ConditionalImprovementStrategy(Strategy):
         labeled_indices = np.flatnonzero(self.idxs_lb)
         labeled_targets = torch.as_tensor(self.Y)[labeled_indices].long()
         if len(labeled_targets) == 0:
-            raise ValueError('OCIL requires at least one labeled training sample')
+            raise ValueError('DECAL requires at least one labeled training sample')
         class_counts = torch.bincount(labeled_targets, minlength=self.n_classes).float()
         class_distribution = class_counts / class_counts.sum()
         labeled_probabilities = probabilities[torch.as_tensor(labeled_indices, dtype=torch.long)]
@@ -128,14 +128,14 @@ class ConditionalImprovementStrategy(Strategy):
         state = state.expand(len(indices), -1)
         features = torch.cat((point_features, state), dim=1)
         if features.shape[1] != self.input_dim or not torch.isfinite(features).all():
-            raise FloatingPointError('Invalid OCIL feature snapshot')
+            raise FloatingPointError('Invalid DECAL feature snapshot')
         return indices, features, candidate_embeddings, candidate_probabilities
 
     def _select_with_prior(self, probabilities, embeddings, entropy, scores, n, guided):
         def draw(available, prior_weights):
             weights = np.asarray(prior_weights, dtype=np.float64).copy()
             if not np.isfinite(weights).all() or not np.isfinite(weights.sum()):
-                raise FloatingPointError('Invalid OCIL acquisition-prior weights')
+                raise FloatingPointError('Invalid DECAL acquisition-prior weights')
             if weights.sum() <= 0:
                 sampling_probabilities = np.full(len(available), 1.0 / len(available))
             else:
@@ -144,7 +144,7 @@ class ConditionalImprovementStrategy(Strategy):
                     weights *= np.power(guidance, self.guidance_power)
                 total = weights.sum()
                 if not np.isfinite(weights).all() or not np.isfinite(total):
-                    raise FloatingPointError('Invalid OCIL guided sampling weights')
+                    raise FloatingPointError('Invalid DECAL guided sampling weights')
                 sampling_probabilities = (
                     np.full(len(available), 1.0 / len(available))
                     if total <= 0 else weights / total
@@ -212,7 +212,7 @@ class ConditionalImprovementStrategy(Strategy):
             features.to(self.device)
         ).detach().cpu().numpy().astype(np.float64)
         if not np.isfinite(predicted_scores).all():
-            raise FloatingPointError('Non-finite OCIL improvement probabilities')
+            raise FloatingPointError('Non-finite DECAL improvement probabilities')
         scores = predicted_scores if guided else np.zeros(len(indices), dtype=np.float64)
         entropy = -torch.special.xlogy(probabilities, probabilities).sum(1)
 
@@ -248,7 +248,7 @@ class ConditionalImprovementStrategy(Strategy):
                     logits, targets[batch_indices]
                 )
                 if not torch.isfinite(loss):
-                    raise FloatingPointError('Non-finite OCIL classifier loss')
+                    raise FloatingPointError('Non-finite DECAL classifier loss')
                 self.optimizer.zero_grad()
                 loss.backward()
                 self.optimizer.step()
@@ -259,10 +259,10 @@ class ConditionalImprovementStrategy(Strategy):
 
     def observe(self, queried_indices, true_labels, round_index=None):
         if self.pending_snapshot is None:
-            raise RuntimeError('OCIL observe called without a pending query snapshot')
+            raise RuntimeError('DECAL observe called without a pending query snapshot')
         queried_indices = np.asarray(queried_indices)
         if not np.array_equal(queried_indices, self.pending_snapshot['indices']):
-            raise ValueError('Observed indices do not match the pending OCIL query')
+            raise ValueError('Observed indices do not match the pending DECAL query')
         labels = torch.as_tensor(true_labels, dtype=torch.long).reshape(-1)
         if len(labels) != len(queried_indices):
             raise ValueError('Observed labels do not match the queried batch size')
@@ -334,12 +334,12 @@ class ConditionalImprovementStrategy(Strategy):
 
     def load_state_dict(self, state):
         if state.get('version') != self.VERSION:
-            raise ValueError('Incompatible OCIL checkpoint version')
+            raise ValueError('Incompatible DECAL checkpoint version')
         self.improvement_classifier.load_state_dict(state['classifier'])
         self.optimizer.load_state_dict(state['optimizer'])
         self.replay.load_state_dict(state['replay'])
         self.completed_rounds = int(state['completed_rounds'])
         self.update_count = int(state['update_count'])
         if self.completed_rounds < 0 or self.update_count < 0:
-            raise ValueError('Invalid OCIL checkpoint counters')
+            raise ValueError('Invalid DECAL checkpoint counters')
         self.pending_snapshot = None

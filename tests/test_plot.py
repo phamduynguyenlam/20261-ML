@@ -10,7 +10,7 @@ import pandas as pd
 import plot
 
 
-class OcilPlotTests(unittest.TestCase):
+class DecalPlotTests(unittest.TestCase):
     def test_plots_algorithm_means_std_round_limit_and_pdf(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -21,7 +21,7 @@ class OcilPlotTests(unittest.TestCase):
                 ('bald', 1, [0.6, 0.8]),
                 ('rand', 0, [0.5, 0.7]),
                 ('rand', 1, [0.7, 0.9]),
-                ('ocil', 0, [0.7, 0.8]),
+                ('decal', 0, [0.7, 0.8]),
                 ('ocil', 1, [0.9, 0.9]),
             ]
             for algorithm, seed, scores in runs:
@@ -33,7 +33,7 @@ class OcilPlotTests(unittest.TestCase):
                     'trunc': -1, 'nEmb': 8, 'lr': 0.001, 'aug': 0,
                     'max_epochs': 1, 'dropout': 0.5,
                     'val_per_round': None if algorithm in ('rand', 'badge') else 0,
-                    'rounds': 0, 'n_drop': 20, 'joint_samples': 1000,
+                    'rounds': 0, 'n_drop': 20,
                     'workers': 0, 'rng_protocol': 'isolated-acquisition-v1',
                 }
                 (result_dir / 'config.json').write_text(
@@ -88,14 +88,14 @@ class OcilPlotTests(unittest.TestCase):
                 ([0, 1], [50.0, 75.0]),
                 ([0, 1], [60.0, 80.0]),
             ])
-            self.assertEqual(plotted_labels, ['OCIL', 'BALD', 'Random'])
+            self.assertEqual(plotted_labels, ['DECAL', 'BALD', 'Random'])
             self.assertEqual(
                 plotted_titles, ['MNIST test accuracy through budget 3']
             )
             self.assertTrue(plotted_xticks)
             self.assertTrue(all(float(tick).is_integer() for tick in plotted_xticks))
-            self.assertEqual(plotted_colors[0], plot.ALGORITHM_COLORS['ocil'])
-            self.assertEqual(bands[0][2], plot.ALGORITHM_COLORS['ocil'])
+            self.assertEqual(plotted_colors[0], plot.ALGORITHM_COLORS['decal'])
+            self.assertEqual(bands[0][2], plot.ALGORITHM_COLORS['decal'])
             self.assertEqual(bands[1][2], plot.ALGORITHM_COLORS['bald'])
             self.assertEqual(len(bands), 3)
             self.assertAlmostEqual(bands[2][0][0], 60 - 10 * 2 ** 0.5)

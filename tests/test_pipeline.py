@@ -48,10 +48,10 @@ class PipelineTests(unittest.TestCase):
             run.main(argv)
         return torch.load(directory / 'checkpoint.pt', weights_only=False), directory
 
-    def test_six_methods_budget_epochs_and_shared_initial_pool(self):
+    def test_five_methods_budget_epochs_and_shared_initial_pool(self):
         initial = []
-        for alg in ('rand', 'entropy', 'coreset', 'badge', 'bald', 'batchbald'):
-            saved, directory = self.execute(alg, alg, ['--dropout', '0.5', '--n-drop', '4', '--joint-samples', '20'])
+        for alg in ('rand', 'entropy', 'coreset', 'badge', 'bald'):
+            saved, directory = self.execute(alg, alg, ['--dropout', '0.5', '--n-drop', '4'])
             initial.append(saved['selections'][0])
             self.assertEqual([row['labeled'] for row in saved['history']], [6, 10, 14, 15])
             self.assertTrue(all(row['epochs'] == 1 for row in saved['history']))
@@ -139,7 +139,7 @@ class PipelineTests(unittest.TestCase):
         self.execute('resnet', 'coreset', ['--data', 'CIFAR10', '--model', 'resnet', '--nEnd', '8'], (X, Y, X[:2], Y[:2]))
 
     def test_bald_probabilities_and_batchnorm(self):
-        saved, _ = self.execute('bald', 'bald', ['--dropout', '0.5', '--n-drop', '3', '--joint-samples', '12', '--rounds', '1'])
+        saved, _ = self.execute('bald', 'bald', ['--dropout', '0.5', '--n-drop', '3', '--rounds', '1'])
         self.assertEqual(saved['history'][-1]['labeled'], 10)
 
         class Tiny(nn.Module):
@@ -308,22 +308,23 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(exhausted['history'][-1]['labels_train'], 19)
         self.assertEqual(exhausted['history'][-1]['labels_val'], 5)
 
-    def test_ocil_rounds_resume_and_online_state(self):
+    def test_decal_rounds_resume_and_online_state(self):
         common = [
             '--nEnd', '14', '--ocil-warmup-rounds', '1',
             '--ocil-epochs', '2', '--ocil-minibatch', '4',
             '--ocil-use-labeled-distance', '0',
         ]
-        full, _ = self.execute('ocil-full', 'ocil', [*common, '--rounds', '2'])
+        full, _ = self.execute('decal-full', 'decal', [*common, '--rounds', '2'])
         first, directory = self.execute(
-            'ocil-resumed', 'ocil', [*common, '--rounds', '1']
+            'decal-resumed', 'decal', [*common, '--rounds', '1']
         )
+        self.assertEqual(full['config']['alg'], 'decal')
         self.assertEqual(full['config']['ocil_prior'], 'entropy')
         self.assertEqual(full['config']['ocil_utility'], 'loo')
         self.assertEqual(full['config']['ocil_target'], 'sign')
         self.assertEqual(first['improvement_state']['completed_rounds'], 1)
         resumed, resumed_directory = self.execute(
-            'ocil-resumed', 'ocil',
+            'decal-resumed', 'decal',
             [*common, '--resume', str(directory / 'checkpoint.pt')],
         )
 
@@ -348,30 +349,31 @@ class PipelineTests(unittest.TestCase):
                     'ocil_contribution_seconds'):
             self.assertIn(key, pd.read_csv(resumed_directory / 'metrics.csv').columns)
 
-    def test_ocil_rejects_legacy_alignment_checkpoint(self):
+    def test_decal_rejects_legacy_alignment_checkpoint(self):
         _, directory = self.execute(
-            'ocil-legacy', 'ocil', ['--nEnd', '14', '--rounds', '1'],
+            'decal-legacy', 'decal', ['--nEnd', '14', '--rounds', '1'],
         )
         checkpoint_path = directory / 'checkpoint.pt'
         checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+        checkpoint['config']['alg'] = 'ocil'
         checkpoint['config'].pop('ocil_utility')
         checkpoint['config']['ocil_target'] = 'median'
         torch.save(checkpoint, checkpoint_path)
 
         with self.assertRaisesRegex(ValueError, 'ocil_utility'):
             self.execute(
-                'ocil-legacy', 'ocil',
+                'decal-legacy', 'decal',
                 ['--nEnd', '14', '--rounds', '2', '--resume', str(checkpoint_path)],
             )
 
-    def test_ocil_does_not_read_unqueried_pool_labels(self):
+    def test_decal_does_not_read_unqueried_pool_labels(self):
         X, Y, X_test, Y_test = self.data
         options = [
             '--nEnd', '14', '--rounds', '2', '--trunc', '-1',
             '--ocil-use-labeled-distance', '0',
             '--ocil-warmup-rounds', '1', '--ocil-epochs', '1',
         ]
-        original, _ = self.execute('ocil-labels-original', 'ocil', options)
+        original, _ = self.execute('decal-labels-original', 'decal', options)
         revealed_before_second_query = (
             original['selections'][0] + original['selections'][1]
         )
@@ -383,20 +385,20 @@ class PipelineTests(unittest.TestCase):
         ) % 10
         changed_data = (X, changed_labels, X_test, Y_test)
         changed, _ = self.execute(
-            'ocil-labels-changed', 'ocil', options, changed_data
+            'decal-labels-changed', 'decal', options, changed_data
         )
         self.assertEqual(original['selections'], changed['selections'])
 
-    def test_ocil_requires_no_validation_budget(self):
+    def test_decal_requires_no_validation_budget(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            self.execute('ocil-validation', 'ocil', ['--val-per-round', '1'])
+            self.execute('decal-validation', 'decal', ['--val-per-round', '1'])
 
-    def test_ocil_warmup_matches_unmodified_badge_selection(self):
+    def test_decal_warmup_matches_unmodified_badge_selection(self):
         baseline, _ = self.execute(
             'badge-warmup', 'badge', ['--nEnd', '10', '--rounds', '1']
         )
         warmup, _ = self.execute(
-            'ocil-warmup', 'ocil',
+            'decal-warmup', 'decal',
             ['--nEnd', '10', '--rounds', '1',
              '--ocil-prior', 'badge', '--ocil-warmup-rounds', '3'],
         )
@@ -406,11 +408,12 @@ class PipelineTests(unittest.TestCase):
         from scripts import run_experiments
 
         with patch('sys.argv', [
-            'run_experiments.py', '--data', 'CIFAR10', '--algorithms', 'ocil',
+            'run_experiments.py', '--data', 'CIFAR10', '--algorithms', 'decal',
             '--seeds', '0', '--nStart', '2', '--nQuery', '2', '--nEnd', '4',
         ]), patch.object(run_experiments.subprocess, 'run') as subprocess_run:
             run_experiments.main()
         command = subprocess_run.call_args.args[0]
+        self.assertEqual(command[command.index('--alg') + 1], 'decal')
         self.assertEqual(command[command.index('--aug') + 1], '1')
         self.assertEqual(command[command.index('--val-per-round') + 1], '0')
 
@@ -418,7 +421,7 @@ class PipelineTests(unittest.TestCase):
         from scripts import run_experiments
 
         with patch('sys.argv', [
-            'run_experiments.py', '--algorithms', 'ocil', '--seeds', '0',
+            'run_experiments.py', '--algorithms', 'decal', '--seeds', '0',
             '--ocil-prior', 'entropy',
             '--ocil-guidance-power', '2', '--ocil-virtual-lr', '0.03',
             '--ocil-loo-repeats', '5', '--ocil-target', 'median',

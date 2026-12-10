@@ -27,7 +27,7 @@ def main():
         settings.append({key: config.get(key) for key in
                          ('data', 'did', 'model', 'nStart', 'nQuery', 'trunc',
                           'nEmb', 'lr', 'aug', 'max_epochs', 'dropout',
-                          'n_drop', 'joint_samples', 'rng_protocol',
+                          'n_drop', 'rng_protocol',
                           'val_per_round')})
         frames.append(pd.read_csv(file))
     if any(setting != settings[0] for setting in settings[1:]):

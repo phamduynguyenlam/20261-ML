@@ -24,7 +24,7 @@ from experiment import (seed_everything, validate_query, data_fingerprint,
                         restore_rng, save_round, validate_resume, acquisition_rng)
 from query_strategies import (RandomSampling, BadgeSampling, BaselineSampling,
     LeastConfidence, MarginSampling, EntropySampling, CoreSet,
-    ActiveLearningByLearning, BaitSampling, BALDDropout, BatchBALDSampling)
+    ActiveLearningByLearning, BaitSampling, BALDDropout)
 from query_strategies.neural_acquisition import NeuralAcquisitionStrategy
 from query_strategies.conditional_improvement import ConditionalImprovementStrategy
 
@@ -32,8 +32,8 @@ from query_strategies.conditional_improvement import ConditionalImprovementStrat
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--alg', help='acquisition algorithm', default='rand',
-                        choices=['rand', 'entropy', 'coreset', 'badge', 'bald', 'batchbald',
-                                 'conf', 'marg', 'bait', 'baseline', 'albl', 'acquisition', 'ocil'])
+                        choices=['rand', 'entropy', 'coreset', 'badge', 'bald',
+                                 'conf', 'marg', 'bait', 'baseline', 'albl', 'acquisition', 'decal'])
     parser.add_argument('--did', help='openML dataset index, if any', type=int, default=0)
     parser.add_argument('--lr', help='learning rate', type=float, default=1e-4)
     parser.add_argument('--model', choices=['mlp', 'resnet', 'vgg', 'lin'], default='mlp')
@@ -56,7 +56,6 @@ def main(argv=None):
     parser.add_argument('--resume', type=Path, default=None, help='trusted checkpoint.pt to resume')
     parser.add_argument('--dropout', type=float, default=0.0)
     parser.add_argument('--n-drop', type=int, default=20)
-    parser.add_argument('--joint-samples', type=int, default=1000)
     parser.add_argument('--val-per-round', type=int, default=None,
                         help='validation labels per round, included in budget (acquisition: 2, others: 0)')
     parser.add_argument('--acq-hidden', type=int, default=32)
@@ -106,7 +105,7 @@ def main(argv=None):
     if opts.ocil_target is None:
         opts.ocil_target = saved_config.get(
             'ocil_target',
-            'median' if opts.alg != 'ocil' else 'sign',
+            'median' if opts.alg != 'decal' else 'sign',
         )
     defaults = (500, 500, 5000) if opts.did == 0 and opts.data == 'CIFAR10' else (100, 100, 1000)
     if opts.alg == 'acquisition' and opts.did == 0 and opts.data == 'MNIST':
@@ -128,15 +127,15 @@ def main(argv=None):
         parser.error('Require did/seed >= 0, nEmb >= 1 and lr > 0')
     if not 0 <= opts.dropout < 1:
         parser.error('dropout must be in [0, 1)')
-    if opts.n_drop < 2 or opts.joint_samples < opts.n_drop or opts.joint_samples % opts.n_drop:
-        parser.error('Require n-drop >= 2, joint-samples >= n-drop and divisible by n-drop')
-    if opts.alg in ('bald', 'batchbald') and opts.dropout <= 0:
-        parser.error('BALD/BatchBALD require --dropout > 0')
+    if opts.n_drop < 2:
+        parser.error('Require n-drop >= 2')
+    if opts.alg == 'bald' and opts.dropout <= 0:
+        parser.error('BALD requires --dropout > 0')
     if opts.alg == 'acquisition':
         if opts.val_per_round < 1 or opts.dropout <= 0:
             parser.error('acquisition requires --val-per-round > 0 and --dropout > 0')
-    if opts.alg == 'ocil' and opts.val_per_round != 0:
-        parser.error('ocil requires --val-per-round 0')
+    if opts.alg == 'decal' and opts.val_per_round != 0:
+        parser.error('DECAL requires --val-per-round 0')
     if (opts.acq_hidden < 1 or not math.isfinite(opts.acq_lr) or opts.acq_lr <= 0
             or not math.isfinite(opts.acq_temperature) or opts.acq_temperature <= 0
             or not 0 <= opts.acq_baseline_decay < 1):
@@ -151,7 +150,7 @@ def main(argv=None):
             or opts.ocil_guidance_power < 0
             or not math.isfinite(opts.ocil_virtual_lr)
             or opts.ocil_virtual_lr <= 0 or opts.ocil_loo_repeats < 1):
-        parser.error('Invalid OCIL hyperparameters')
+        parser.error('Invalid DECAL hyperparameters')
     if opts.device == 'cuda' and not torch.cuda.is_available():
         parser.error('CUDA is unavailable; use --device cpu or auto')
     seed_everything(opts.seed)
@@ -270,7 +269,6 @@ def main(argv=None):
     args['device'] = opts.device
     args['n_classes'] = opts.nClasses
     args['n_drop'] = opts.n_drop
-    args['joint_samples'] = opts.joint_samples
     args['ocil_target'] = opts.ocil_target
     args['ocil_warmup_rounds'] = opts.ocil_warmup_rounds
     args['ocil_use_labeled_distance'] = opts.ocil_use_labeled_distance
@@ -353,8 +351,6 @@ def main(argv=None):
         strategy = RandomSampling(X_pool, Y_pool, idxs_lb, net, handler, args)
     elif opts.alg == 'bald':
         strategy = BALDDropout(X_pool, Y_pool, idxs_lb, net, handler, args, n_drop=opts.n_drop)
-    elif opts.alg == 'batchbald':
-        strategy = BatchBALDSampling(X_pool, Y_pool, idxs_lb, net, handler, args)
     elif opts.alg == 'bait': # bait sampling
         strategy = BaitSampling(X_pool, Y_pool, idxs_lb, net, handler, args)
     elif opts.alg == 'conf': # confidence-based sampling
@@ -375,7 +371,7 @@ def main(argv=None):
         strategy = ActiveLearningByLearning(X_pool, Y_pool, idxs_lb, net, handler, args, strategy_list=albl_list, delta=0.1)
     elif opts.alg == 'acquisition':
         strategy = NeuralAcquisitionStrategy(X_pool, Y_pool, idxs_lb, net, handler, args)
-    elif opts.alg == 'ocil':
+    elif opts.alg == 'decal':
         with acquisition_rng(opts.seed, 0x0C11):
             strategy = ConditionalImprovementStrategy(
                 X_pool, Y_pool, idxs_lb, net, handler, args
@@ -408,7 +404,7 @@ def main(argv=None):
     latest_val_ce = None
     policy = None
     acquisition_history = None
-    improvement_state = strategy if opts.alg == 'ocil' else None
+    improvement_state = strategy if opts.alg == 'decal' else None
     if opts.alg == 'acquisition':
         with acquisition_rng(opts.seed, 0xAC01):
             policy = AcquisitionPolicy(strategy.point_feature_dim, strategy.device,
@@ -416,7 +412,7 @@ def main(argv=None):
                                        temperature=opts.acq_temperature,
                                        baseline_decay=opts.acq_baseline_decay)
         acquisition_history = []
-    elif opts.alg == 'ocil':
+    elif opts.alg == 'decal':
         acquisition_history = []
     if opts.resume:
         saved = saved_checkpoint
@@ -443,7 +439,7 @@ def main(argv=None):
             acquisition_history = saved.get('acquisition_history') or []
         if improvement_state is not None:
             if saved.get('improvement_state') is None:
-                raise ValueError('Resume checkpoint is missing OCIL state')
+                raise ValueError('Resume checkpoint is missing DECAL state')
             improvement_state.load_state_dict(saved['improvement_state'])
             acquisition_history = saved.get('acquisition_history') or []
         latest_val_ce = history[-1].get('val_ce_after')

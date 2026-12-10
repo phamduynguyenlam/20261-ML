@@ -114,6 +114,9 @@ def save_round(directory, strategy, config, fingerprint, history, selections,
 def validate_resume(saved, config, fingerprint):
     mutable = {'resume', 'output', 'path', 'rounds', 'nEnd', 'device'}
     saved_config = saved.get('config', {})
+    if config.get('alg') == 'decal' and saved_config.get('alg') == 'ocil':
+        saved_config = dict(saved_config)
+        saved_config['alg'] = 'decal'
     if saved.get('bandit') is not None or saved_config.get('alg') == 'bandit':
         raise ValueError('Legacy bandit checkpoint is incompatible with neural acquisition; start a new run')
     legacy_defaults = {'val_per_round': 0, 'acq_hidden': 32, 'acq_lr': 0.001,
@@ -127,7 +130,7 @@ def validate_resume(saved, config, fingerprint):
                        'ocil_prior': 'badge', 'ocil_guidance_power': 1.0,
                        'ocil_virtual_lr': 0.01, 'ocil_loo_repeats': 3}
     legacy_defaults['ocil_utility'] = (
-        'alignment' if saved_config.get('alg') == 'ocil'
+        'alignment' if saved_config.get('alg') in ('ocil', 'decal')
         and 'ocil_utility' not in saved_config else 'loo'
     )
     changes = [

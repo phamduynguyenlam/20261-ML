@@ -16,7 +16,7 @@ DEFAULT_RESULTS = [
 CONFIG_KEYS = (
     'data', 'did', 'model', 'nStart', 'nQuery', 'nEnd', 'rounds', 'trunc',
     'nEmb', 'lr', 'aug', 'max_epochs', 'dropout', 'n_drop',
-    'joint_samples', 'workers', 'rng_protocol',
+    'workers', 'rng_protocol',
 )
 ALGORITHM_LABELS = {
     'rand': 'Random',
@@ -24,8 +24,7 @@ ALGORITHM_LABELS = {
     'bald': 'BALD',
     'badge': 'BADGE',
     'coreset': 'CoreSet',
-    'batchbald': 'BatchBALD',
-    'ocil': 'OCIL',
+    'decal': 'DECAL',
 }
 ALGORITHM_COLORS = {
     'rand': '#7f7f7f',
@@ -33,10 +32,9 @@ ALGORITHM_COLORS = {
     'bald': '#2ca02c',
     'badge': '#9467bd',
     'coreset': '#d62728',
-    'batchbald': '#8c564b',
-    'ocil': '#1f77b4',
+    'decal': '#1f77b4',
 }
-ALGORITHM_ORDER = ('ocil', 'bald', 'coreset', 'entropy', 'rand', 'batchbald')
+ALGORITHM_ORDER = ('decal', 'bald', 'coreset', 'entropy', 'rand')
 EXCLUDED_ALGORITHMS = {'badge'}
 
 
@@ -66,6 +64,8 @@ def load_runs(result_roots):
             raise ValueError(f'{result_dir} is missing metrics.csv')
         config = json.loads(config_path.read_text(encoding='utf-8'))
         algorithm = config.get('alg')
+        if algorithm == 'ocil':
+            algorithm = 'decal'
         if algorithm not in ALGORITHM_LABELS:
             raise ValueError(f'{result_dir} has unsupported algorithm {algorithm!r}')
         current_settings = {key: config.get(key) for key in CONFIG_KEYS}
@@ -130,7 +130,7 @@ def main(argv=None):
     )
     parser.add_argument(
         '--output', type=Path,
-        default=Path('results/mnist_ocil_accuracy_by_round.pdf'),
+        default=Path('results/mnist_decal_accuracy_by_round.pdf'),
         help='PDF output path',
     )
     parser.add_argument(

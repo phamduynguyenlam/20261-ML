@@ -12,16 +12,15 @@ def main():
     parser.add_argument('--seeds', nargs='+', type=int, default=[0, 1, 2])
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--algorithms', nargs='+',
-                        choices=['rand', 'entropy', 'coreset', 'badge', 'bald', 'batchbald',
-                                 'acquisition', 'ocil'],
-                        default=['rand', 'entropy', 'coreset', 'badge', 'bald', 'batchbald', 'acquisition'])
+                        choices=['rand', 'entropy', 'coreset', 'badge', 'bald',
+                                 'acquisition', 'decal'],
+                        default=['rand', 'entropy', 'coreset', 'badge', 'bald', 'acquisition'])
     parser.add_argument('--model', choices=['mlp', 'lin', 'resnet', 'vgg'], default=None)
     parser.add_argument('--lr', type=float, default=0.001)
     parser.add_argument('--dropout', type=float, default=0.5)
     parser.add_argument('--aug', type=int, choices=[0, 1], default=None)
     parser.add_argument('--nEmb', type=int, default=128)
     parser.add_argument('--n-drop', type=int, default=20)
-    parser.add_argument('--joint-samples', type=int, default=1000)
     parser.add_argument('--max-epochs', type=int, default=50)
     parser.add_argument('--trunc', type=int, default=10000)
     parser.add_argument('--nStart', type=int, default=None)
@@ -60,20 +59,20 @@ def main():
     if args.val_per_round is None:
         # Share the same validation partition and label cost across this run group.
         args.val_per_round = 2 if 'acquisition' in args.algorithms else 0
-    if args.n_drop < 2 or args.joint_samples < args.n_drop or args.joint_samples % args.n_drop:
-        parser.error('Require n-drop >= 2 and joint-samples >= n-drop, divisible by n-drop')
+    if args.n_drop < 2:
+        parser.error('n-drop must be >= 2')
     if not 0 <= args.dropout < 1:
         parser.error('dropout must be in [0, 1)')
-    if any(alg in ('bald', 'batchbald', 'acquisition') for alg in args.algorithms) and args.dropout <= 0:
-        parser.error('BALD/BatchBALD/acquisition require --dropout > 0')
+    if any(alg in ('bald', 'acquisition') for alg in args.algorithms) and args.dropout <= 0:
+        parser.error('BALD/acquisition require --dropout > 0')
     defaults = (500, 500, 5000) if args.data == 'CIFAR10' else (100, 20, 1000)
     for key, value in zip(('nStart', 'nQuery', 'nEnd'), defaults):
         if getattr(args, key) is None:
             setattr(args, key, value)
     if args.val_per_round < 0 or args.val_per_round >= args.nQuery:
         parser.error('--val-per-round must be nonnegative and less than --nQuery')
-    if 'ocil' in args.algorithms and args.val_per_round != 0:
-        parser.error('ocil requires --val-per-round 0')
+    if 'decal' in args.algorithms and args.val_per_round != 0:
+        parser.error('DECAL requires --val-per-round 0')
     if 'acquisition' in args.algorithms:
         if args.val_per_round < 1:
             parser.error('acquisition requires --val-per-round > 0')
@@ -86,7 +85,7 @@ def main():
             or not math.isfinite(args.ocil_floor) or not 0 <= args.ocil_floor <= 1
             or not math.isfinite(args.ocil_exploration)
             or not 0 <= args.ocil_exploration <= 1):
-        parser.error('Invalid OCIL hyperparameters')
+        parser.error('Invalid DECAL hyperparameters')
     if ((args.ocil_guidance_power is not None
          and (not math.isfinite(args.ocil_guidance_power)
               or args.ocil_guidance_power < 0))
@@ -94,7 +93,7 @@ def main():
                 and (not math.isfinite(args.ocil_virtual_lr)
                      or args.ocil_virtual_lr <= 0))
             or (args.ocil_loo_repeats is not None and args.ocil_loo_repeats < 1)):
-        parser.error('Invalid OCIL guidance/virtual-utility hyperparameters')
+        parser.error('Invalid DECAL guidance/virtual-utility hyperparameters')
     if args.aug is None:
         args.aug = int(args.data == 'CIFAR10')
     root = Path(__file__).resolve().parents[1]
@@ -109,7 +108,7 @@ def main():
                        '--nEnd', str(args.nEnd), '--rounds', str(args.rounds),
                        '--lr', str(args.lr), '--dropout', str(args.dropout),
                        '--aug', str(args.aug), '--nEmb', str(args.nEmb), '--n-drop', str(args.n_drop),
-                       '--joint-samples', str(args.joint_samples), '--trunc', str(args.trunc),
+                       '--trunc', str(args.trunc),
                        '--val-per-round', str(args.val_per_round),
                        '--acq-hidden', str(args.acq_hidden), '--acq-lr', str(args.acq_lr),
                        '--acq-temperature', str(args.acq_temperature),
