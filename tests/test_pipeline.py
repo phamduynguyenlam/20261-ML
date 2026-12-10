@@ -308,6 +308,87 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(exhausted['history'][-1]['labels_train'], 19)
         self.assertEqual(exhausted['history'][-1]['labels_val'], 5)
 
+    def test_ocil_rounds_resume_and_online_state(self):
+        common = [
+            '--nEnd', '14', '--ocil-warmup-rounds', '1',
+            '--ocil-epochs', '2', '--ocil-minibatch', '4',
+            '--ocil-use-labeled-distance', '0',
+        ]
+        full, _ = self.execute('ocil-full', 'ocil', [*common, '--rounds', '2'])
+        first, directory = self.execute(
+            'ocil-resumed', 'ocil', [*common, '--rounds', '1']
+        )
+        self.assertEqual(first['improvement_state']['completed_rounds'], 1)
+        resumed, resumed_directory = self.execute(
+            'ocil-resumed', 'ocil',
+            [*common, '--resume', str(directory / 'checkpoint.pt')],
+        )
+
+        self.assertEqual(full['selections'], resumed['selections'])
+        self.assertEqual(full['improvement_state']['completed_rounds'], 2)
+        self.assertEqual(full['improvement_state']['update_count'],
+                         resumed['improvement_state']['update_count'])
+        def without_times(history):
+            return [{key: value for key, value in item.items()
+                     if not key.endswith('_seconds')} for item in history]
+        self.assertEqual(without_times(full['acquisition_history']),
+                         without_times(resumed['acquisition_history']))
+        for key, value in full['improvement_state']['classifier'].items():
+            self.assertTrue(torch.equal(value, resumed['improvement_state']['classifier'][key]), key)
+        for expected, actual in zip(full['history'], resumed['history']):
+            self.assertEqual(expected['accuracy'], actual['accuracy'])
+        self.assertTrue((resumed_directory / 'acquisition_history.json').exists())
+        self.assertIn('improvement_update_seconds', full['history'][-1])
+
+    def test_ocil_does_not_read_unqueried_pool_labels(self):
+        X, Y, X_test, Y_test = self.data
+        initial = np.arange(len(Y))
+        np.random.default_rng(7).shuffle(initial)
+        unlabeled = np.ones(len(Y), dtype=bool)
+        unlabeled[initial[:6]] = False
+        changed_labels = Y.clone()
+        changed_labels[torch.as_tensor(unlabeled)] = (
+            changed_labels[torch.as_tensor(unlabeled)] + 3
+        ) % 10
+        changed_data = (X, changed_labels, X_test, Y_test)
+        options = [
+            '--nEnd', '10', '--rounds', '1',
+            '--ocil-use-labeled-distance', '0',
+            '--ocil-warmup-rounds', '1', '--ocil-epochs', '1',
+        ]
+        original, _ = self.execute('ocil-labels-original', 'ocil', options)
+        changed, _ = self.execute(
+            'ocil-labels-changed', 'ocil', options, changed_data
+        )
+        self.assertEqual(original['selections'], changed['selections'])
+
+    def test_ocil_requires_no_validation_budget(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.execute('ocil-validation', 'ocil', ['--val-per-round', '1'])
+
+    def test_ocil_warmup_matches_unmodified_badge_selection(self):
+        baseline, _ = self.execute(
+            'badge-warmup', 'badge', ['--nEnd', '10', '--rounds', '1']
+        )
+        warmup, _ = self.execute(
+            'ocil-warmup', 'ocil',
+            ['--nEnd', '10', '--rounds', '1',
+             '--ocil-warmup-rounds', '3'],
+        )
+        self.assertEqual(baseline['selections'][1], warmup['selections'][1])
+
+    def test_runner_forwards_cifar_augmentation(self):
+        from scripts import run_experiments
+
+        with patch('sys.argv', [
+            'run_experiments.py', '--data', 'CIFAR10', '--algorithms', 'ocil',
+            '--seeds', '0', '--nStart', '2', '--nQuery', '2', '--nEnd', '4',
+        ]), patch.object(run_experiments.subprocess, 'run') as subprocess_run:
+            run_experiments.main()
+        command = subprocess_run.call_args.args[0]
+        self.assertEqual(command[command.index('--aug') + 1], '1')
+        self.assertEqual(command[command.index('--val-per-round') + 1], '0')
+
 
 if __name__ == '__main__':
     unittest.main()

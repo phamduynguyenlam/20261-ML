@@ -1,5 +1,6 @@
 """Run comparable active learning experiments with one shared configuration."""
 import argparse
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -12,11 +13,12 @@ def main():
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--algorithms', nargs='+',
                         choices=['rand', 'entropy', 'coreset', 'badge', 'bald', 'batchbald',
-                                 'acquisition'],
+                                 'acquisition', 'ocil'],
                         default=['rand', 'entropy', 'coreset', 'badge', 'bald', 'batchbald', 'acquisition'])
     parser.add_argument('--model', choices=['mlp', 'lin', 'resnet', 'vgg'], default=None)
     parser.add_argument('--lr', type=float, default=0.001)
     parser.add_argument('--dropout', type=float, default=0.5)
+    parser.add_argument('--aug', type=int, choices=[0, 1], default=None)
     parser.add_argument('--nEmb', type=int, default=128)
     parser.add_argument('--n-drop', type=int, default=20)
     parser.add_argument('--joint-samples', type=int, default=1000)
@@ -31,6 +33,17 @@ def main():
     parser.add_argument('--acq-lr', type=float, default=0.001)
     parser.add_argument('--acq-temperature', type=float, default=1.0)
     parser.add_argument('--acq-baseline-decay', type=float, default=0.9)
+    parser.add_argument('--ocil-hidden', type=int, default=32)
+    parser.add_argument('--ocil-lr', type=float, default=0.001)
+    parser.add_argument('--ocil-epochs', type=int, default=10)
+    parser.add_argument('--ocil-replay-size', type=int, default=2048)
+    parser.add_argument('--ocil-minibatch', type=int, default=64)
+    parser.add_argument('--ocil-warmup-rounds', type=int, default=3)
+    parser.add_argument('--ocil-target', choices=['median', 'sign'], default='median')
+    parser.add_argument('--ocil-floor', type=float, default=0.2)
+    parser.add_argument('--ocil-exploration', type=float, default=0.1)
+    parser.add_argument('--ocil-selection', choices=['badge'], default='badge')
+    parser.add_argument('--ocil-use-labeled-distance', type=int, choices=[0, 1], default=1)
     parser.add_argument('--path', type=Path, default=Path('data'))
     parser.add_argument('--output', type=Path, default=Path('results'))
     parser.add_argument('--resume', action='store_true')
@@ -50,12 +63,23 @@ def main():
             setattr(args, key, value)
     if args.val_per_round < 0 or args.val_per_round >= args.nQuery:
         parser.error('--val-per-round must be nonnegative and less than --nQuery')
+    if 'ocil' in args.algorithms and args.val_per_round != 0:
+        parser.error('ocil requires --val-per-round 0')
     if 'acquisition' in args.algorithms:
         if args.val_per_round < 1:
             parser.error('acquisition requires --val-per-round > 0')
     if (args.acq_hidden < 1 or args.acq_lr <= 0 or args.acq_temperature <= 0
             or not 0 <= args.acq_baseline_decay < 1):
         parser.error('Invalid acquisition hyperparameters')
+    if (args.ocil_hidden < 1 or args.ocil_epochs < 1 or args.ocil_replay_size < 1
+            or args.ocil_minibatch < 1 or args.ocil_warmup_rounds < 0
+            or not math.isfinite(args.ocil_lr) or args.ocil_lr <= 0
+            or not math.isfinite(args.ocil_floor) or not 0 <= args.ocil_floor <= 1
+            or not math.isfinite(args.ocil_exploration)
+            or not 0 <= args.ocil_exploration <= 1):
+        parser.error('Invalid OCIL hyperparameters')
+    if args.aug is None:
+        args.aug = int(args.data == 'CIFAR10')
     root = Path(__file__).resolve().parents[1]
     model = args.model or ('mlp' if args.data == 'MNIST' else 'resnet')
     for seed in args.seeds:
@@ -67,12 +91,22 @@ def main():
                        '--nStart', str(args.nStart), '--nQuery', str(args.nQuery),
                        '--nEnd', str(args.nEnd), '--rounds', str(args.rounds),
                        '--lr', str(args.lr), '--dropout', str(args.dropout),
-                       '--nEmb', str(args.nEmb), '--n-drop', str(args.n_drop),
+                       '--aug', str(args.aug), '--nEmb', str(args.nEmb), '--n-drop', str(args.n_drop),
                        '--joint-samples', str(args.joint_samples), '--trunc', str(args.trunc),
                        '--val-per-round', str(args.val_per_round),
                        '--acq-hidden', str(args.acq_hidden), '--acq-lr', str(args.acq_lr),
                        '--acq-temperature', str(args.acq_temperature),
                        '--acq-baseline-decay', str(args.acq_baseline_decay),
+                       '--ocil-hidden', str(args.ocil_hidden), '--ocil-lr', str(args.ocil_lr),
+                       '--ocil-epochs', str(args.ocil_epochs),
+                       '--ocil-replay-size', str(args.ocil_replay_size),
+                       '--ocil-minibatch', str(args.ocil_minibatch),
+                       '--ocil-warmup-rounds', str(args.ocil_warmup_rounds),
+                       '--ocil-target', args.ocil_target,
+                       '--ocil-floor', str(args.ocil_floor),
+                       '--ocil-exploration', str(args.ocil_exploration),
+                       '--ocil-selection', args.ocil_selection,
+                       '--ocil-use-labeled-distance', str(args.ocil_use_labeled_distance),
                        '--path', str(args.path.resolve()), '--output', str(output)]
             checkpoint = output / 'checkpoint.pt'
             if args.resume and checkpoint.exists():

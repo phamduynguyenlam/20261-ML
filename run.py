@@ -26,13 +26,14 @@ from query_strategies import (RandomSampling, BadgeSampling, BaselineSampling,
     LeastConfidence, MarginSampling, EntropySampling, CoreSet,
     ActiveLearningByLearning, BaitSampling, BALDDropout, BatchBALDSampling)
 from query_strategies.neural_acquisition import NeuralAcquisitionStrategy
+from query_strategies.conditional_improvement import ConditionalImprovementStrategy
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--alg', help='acquisition algorithm', default='rand',
                         choices=['rand', 'entropy', 'coreset', 'badge', 'bald', 'batchbald',
-                                 'conf', 'marg', 'bait', 'baseline', 'albl', 'acquisition'])
+                                 'conf', 'marg', 'bait', 'baseline', 'albl', 'acquisition', 'ocil'])
     parser.add_argument('--did', help='openML dataset index, if any', type=int, default=0)
     parser.add_argument('--lr', help='learning rate', type=float, default=1e-4)
     parser.add_argument('--model', choices=['mlp', 'resnet', 'vgg', 'lin'], default='mlp')
@@ -62,6 +63,17 @@ def main(argv=None):
     parser.add_argument('--acq-lr', type=float, default=0.001)
     parser.add_argument('--acq-temperature', type=float, default=1.0)
     parser.add_argument('--acq-baseline-decay', type=float, default=0.9)
+    parser.add_argument('--ocil-hidden', type=int, default=32)
+    parser.add_argument('--ocil-lr', type=float, default=0.001)
+    parser.add_argument('--ocil-epochs', type=int, default=10)
+    parser.add_argument('--ocil-replay-size', type=int, default=2048)
+    parser.add_argument('--ocil-minibatch', type=int, default=64)
+    parser.add_argument('--ocil-warmup-rounds', type=int, default=3)
+    parser.add_argument('--ocil-target', choices=['median', 'sign'], default='median')
+    parser.add_argument('--ocil-floor', type=float, default=0.2)
+    parser.add_argument('--ocil-exploration', type=float, default=0.1)
+    parser.add_argument('--ocil-selection', choices=['badge'], default='badge')
+    parser.add_argument('--ocil-use-labeled-distance', type=int, choices=[0, 1], default=1)
     opts = parser.parse_args(argv)
     defaults = (500, 500, 5000) if opts.did == 0 and opts.data == 'CIFAR10' else (100, 100, 1000)
     if opts.alg == 'acquisition' and opts.did == 0 and opts.data == 'MNIST':
@@ -90,10 +102,19 @@ def main(argv=None):
     if opts.alg == 'acquisition':
         if opts.val_per_round < 1 or opts.dropout <= 0:
             parser.error('acquisition requires --val-per-round > 0 and --dropout > 0')
+    if opts.alg == 'ocil' and opts.val_per_round != 0:
+        parser.error('ocil requires --val-per-round 0')
     if (opts.acq_hidden < 1 or not math.isfinite(opts.acq_lr) or opts.acq_lr <= 0
             or not math.isfinite(opts.acq_temperature) or opts.acq_temperature <= 0
             or not 0 <= opts.acq_baseline_decay < 1):
         parser.error('Invalid acquisition hidden/lr/temperature/baseline-decay')
+    if (opts.ocil_hidden < 1 or opts.ocil_epochs < 1 or opts.ocil_replay_size < 1
+            or opts.ocil_minibatch < 1 or opts.ocil_warmup_rounds < 0
+            or not math.isfinite(opts.ocil_lr) or opts.ocil_lr <= 0
+            or not math.isfinite(opts.ocil_floor) or not 0 <= opts.ocil_floor <= 1
+            or not math.isfinite(opts.ocil_exploration)
+            or not 0 <= opts.ocil_exploration <= 1):
+        parser.error('Invalid OCIL hyperparameters')
     if opts.device == 'cuda' and not torch.cuda.is_available():
         parser.error('CUDA is unavailable; use --device cpu or auto')
     seed_everything(opts.seed)
@@ -213,6 +234,16 @@ def main(argv=None):
     args['n_classes'] = opts.nClasses
     args['n_drop'] = opts.n_drop
     args['joint_samples'] = opts.joint_samples
+    args['ocil_target'] = opts.ocil_target
+    args['ocil_warmup_rounds'] = opts.ocil_warmup_rounds
+    args['ocil_use_labeled_distance'] = opts.ocil_use_labeled_distance
+    args['ocil_floor'] = opts.ocil_floor
+    args['ocil_exploration'] = opts.ocil_exploration
+    args['ocil_epochs'] = opts.ocil_epochs
+    args['ocil_minibatch'] = opts.ocil_minibatch
+    args['ocil_lr'] = opts.ocil_lr
+    args['ocil_hidden'] = opts.ocil_hidden
+    args['ocil_replay_size'] = opts.ocil_replay_size
     if opts.max_epochs is not None:
         args['max_epochs'] = opts.max_epochs
     args['loader_tr_args']['num_workers'] = opts.workers
@@ -226,6 +257,7 @@ def main(argv=None):
     if opts.nStart > n_pool:
         parser.error('nStart exceeds pool size')
     budget = min(opts.nEnd, n_pool)
+    args['nEnd'] = budget
     NUM_ROUND = math.ceil((budget - NUM_INIT_LB) / NUM_QUERY)
     if opts.rounds:
         NUM_ROUND = min(NUM_ROUND, opts.rounds)
@@ -301,6 +333,11 @@ def main(argv=None):
         strategy = ActiveLearningByLearning(X_pool, Y_pool, idxs_lb, net, handler, args, strategy_list=albl_list, delta=0.1)
     elif opts.alg == 'acquisition':
         strategy = NeuralAcquisitionStrategy(X_pool, Y_pool, idxs_lb, net, handler, args)
+    elif opts.alg == 'ocil':
+        with acquisition_rng(opts.seed, 0x0C11):
+            strategy = ConditionalImprovementStrategy(
+                X_pool, Y_pool, idxs_lb, net, handler, args
+            )
     else:
         print('choose a valid acquisition function', flush=True)
         raise ValueError
@@ -329,12 +366,15 @@ def main(argv=None):
     latest_val_ce = None
     policy = None
     acquisition_history = None
+    improvement_state = strategy if opts.alg == 'ocil' else None
     if opts.alg == 'acquisition':
         with acquisition_rng(opts.seed, 0xAC01):
             policy = AcquisitionPolicy(strategy.point_feature_dim, strategy.device,
                                        hidden=opts.acq_hidden, learning_rate=opts.acq_lr,
                                        temperature=opts.acq_temperature,
                                        baseline_decay=opts.acq_baseline_decay)
+        acquisition_history = []
+    elif opts.alg == 'ocil':
         acquisition_history = []
     if opts.resume:
         saved = torch.load(opts.resume, map_location='cpu', weights_only=False)
@@ -359,10 +399,16 @@ def main(argv=None):
                 raise ValueError('Resume checkpoint is missing acquisition policy state')
             policy.load_state_dict(saved['acquisition'])
             acquisition_history = saved.get('acquisition_history') or []
+        if improvement_state is not None:
+            if saved.get('improvement_state') is None:
+                raise ValueError('Resume checkpoint is missing OCIL state')
+            improvement_state.load_state_dict(saved['improvement_state'])
+            acquisition_history = saved.get('acquisition_history') or []
         latest_val_ce = history[-1].get('val_ce_after')
         restore_rng(saved['rng'])
         save_round(output, strategy, config, fingerprint, history, selections,
-                   pool_state, policy, acquisition_history)
+                   pool_state, policy, acquisition_history,
+                   improvement_state=improvement_state)
     elif (output / 'checkpoint.pt').exists():
         parser.error('Output already has a checkpoint: use --resume or a new --output')
     (output / 'config.json').write_text(json.dumps(config, indent=2), encoding='utf-8')
@@ -387,8 +433,10 @@ def main(argv=None):
 
     for rd in range(start_round, NUM_ROUND + 1):
         acquisition_seconds = feature_seconds = sampling_seconds = policy_update_seconds = 0.0
+        improvement_update_seconds = 0.0
         val_ce_before = val_ce_after = reward = None
         snapshot = trajectory = update_metrics = None
+        improvement_details = None
         selected_original_indices = np.empty(0, dtype=np.int64)
         if rd > 0:
             sync_device()
@@ -400,6 +448,14 @@ def main(argv=None):
                 with acquisition_rng(opts.seed, rd):
                     q_idxs = validate_query(strategy.query(n), n, idxs_lb)
                 idxs_lb[q_idxs] = True
+                selected_original_indices = q_idxs.copy()
+                if improvement_state is not None:
+                    update_started = time.perf_counter()
+                    with acquisition_rng(opts.seed, rd * 16 + 11):
+                        improvement_details = strategy.observe(
+                            q_idxs, torch.as_tensor(Y_pool)[q_idxs], round_index=rd
+                        )
+                    improvement_update_seconds = time.perf_counter() - update_started
                 selections.append(q_idxs.tolist())
                 strategy.update(idxs_lb)
             else:
@@ -476,6 +532,8 @@ def main(argv=None):
                             seed=opts.seed, alg=opts.alg, val_ce_before=val_ce_before,
                             val_ce_after=val_ce_after, reward=reward, feature_seconds=feature_seconds,
                             sampling_seconds=sampling_seconds, policy_update_seconds=policy_update_seconds))
+        if improvement_state is not None:
+            history[-1]['improvement_update_seconds'] = improvement_update_seconds
         if policy is not None and rd > 0:
             metrics = dict(reward=reward, baseline_before=policy.baseline, baseline_after=policy.baseline,
                            advantage=None, trajectory_log_probability=(float(trajectory.log_probs.sum())
@@ -486,10 +544,16 @@ def main(argv=None):
                                             **metrics, feature_seconds=feature_seconds,
                                             sampling_seconds=sampling_seconds,
                                             policy_update_seconds=policy_update_seconds))
+        if improvement_state is not None and improvement_details is not None:
+            acquisition_history.append({
+                **improvement_details,
+                'improvement_update_seconds': improvement_update_seconds,
+            })
         # Release snapshots/graphs; checkpoints contain no pool feature tensors.
         snapshot = trajectory = None
         save_round(output, strategy, config, fingerprint, history, selections,
-                   pool_state, policy, acquisition_history)
+                   pool_state, policy, acquisition_history,
+                   improvement_state=improvement_state)
         print(f'{labels_total}\ttrain={labels_train} val={labels_val}'
               f'\ttesting accuracy {accuracy:.6f}', flush=True)
         gc.collect()

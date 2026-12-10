@@ -79,7 +79,8 @@ def write_results(directory, history):
 
 
 def save_round(directory, strategy, config, fingerprint, history, selections,
-               pool_state=None, acquisition=None, acquisition_history=None):
+               pool_state=None, acquisition=None, acquisition_history=None,
+               improvement_state=None):
     target = Path(directory) / 'checkpoint.pt'
     temporary = target.with_suffix('.pt.tmp')
     checkpoint = {
@@ -93,6 +94,8 @@ def save_round(directory, strategy, config, fingerprint, history, selections,
         'pool_state': pool_state.state_dict() if pool_state is not None else None,
         'acquisition': acquisition.state_dict() if acquisition is not None else None,
         'acquisition_history': acquisition_history,
+        'improvement_state': (improvement_state.state_dict()
+                              if improvement_state is not None else None),
     }
     torch.save(checkpoint, temporary)
     temporary.replace(target)
@@ -113,7 +116,13 @@ def validate_resume(saved, config, fingerprint):
     if saved.get('bandit') is not None or saved.get('config', {}).get('alg') == 'bandit':
         raise ValueError('Legacy bandit checkpoint is incompatible with neural acquisition; start a new run')
     legacy_defaults = {'val_per_round': 0, 'acq_hidden': 32, 'acq_lr': 0.001,
-                       'acq_temperature': 1.0, 'acq_baseline_decay': 0.9}
+                       'acq_temperature': 1.0, 'acq_baseline_decay': 0.9,
+                       'ocil_hidden': 32, 'ocil_lr': 0.001, 'ocil_epochs': 10,
+                       'ocil_replay_size': 2048, 'ocil_minibatch': 64,
+                       'ocil_warmup_rounds': 3, 'ocil_target': 'median',
+                       'ocil_floor': 0.2, 'ocil_exploration': 0.1,
+                       'ocil_selection': 'badge',
+                       'ocil_use_labeled_distance': 1}
     changes = [
         key for key in config
         if key not in mutable

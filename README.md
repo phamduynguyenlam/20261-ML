@@ -56,6 +56,35 @@ forcing trên cùng feature snapshot và thứ tự sampling; kiểm tra log-pro
 trước khi backward. Policy không update giữa sampling và recompute, không tái
 tính feature bằng classifier mới. Snapshot/graph không giữ qua round hoàn tất.
 
+## Online Conditional Improvement Learning (OCIL)
+
+`--alg ocil` thêm acquisition classifier độc lập với policy `acquisition`.
+Classifier nhận probabilities, uncertainty/confidence, pseudo-gradient và norm
+của embedding, khoảng cách cosine tối thiểu tới labeled set, cùng learning state.
+Sau mỗi batch query, OCIL dùng nhãn vừa mở để tính leave-one-out alignment giữa
+các last-layer gradients; target mặc định là utility lớn hơn median trong batch.
+Các feature/target được giữ trong replay buffer hữu hạn và classifier học bằng BCE.
+
+Ba acquisition round đầu mặc định dùng BADGE thuần để thu thập supervision. Sau
+warm-up, classifier điều chỉnh xác suất BADGE bằng probability floor `0.2` và
+uniform exploration `0.1`; center đầu tiên vẫn chọn như BADGE. OCIL không dùng
+validation labels, PPO hay MC Dropout và yêu cầu `--val-per-round 0`. Chỉ nhãn của
+các điểm đã query được đưa vào target; nhãn toàn bộ unlabeled pool không được đọc.
+Checkpoint lưu classifier, optimizer, replay buffer và số round để resume chính xác.
+
+Ví dụ smoke MNIST:
+
+```powershell
+python -u run.py --data MNIST --model mlp --alg ocil --nStart 100 --nQuery 20 --nEnd 1000 --val-per-round 0 --max-epochs 2 --trunc 1000 --rounds 4 --ocil-warmup-rounds 1 --ocil-use-labeled-distance 0 --seed 0 --device auto --output results/mnist_ocil_smoke
+```
+
+Runner hỗ trợ nhiều seed và truyền `--aug 1` mặc định cho CIFAR10 để đồng nhất
+augmentation với các thí nghiệm baseline hiện tại:
+
+```powershell
+python scripts/run_experiments.py --data CIFAR10 --algorithms ocil --seeds 0 1 2 --val-per-round 0 --output results/cifar10_ocil
+```
+
 ## Ngân sách và chia pool
 
 MNIST acquisition mặc định `nStart=100`, `nQuery=20`, `val-per-round=2`, `nEnd=1000`.
@@ -129,10 +158,10 @@ Tái lập được kiểm tra trong cùng môi trường; phần cứng/version
 sai số số học khác.
 
 Output có config.json, metrics.csv, initial_pool.npz, selections.json,
-checkpoint.pt và acquisition_history.json cho policy. History lưu selected original
-indices đúng thứ tự, reward, baseline_before/after, advantage, trajectory log-prob,
-policy loss, gradient norm và thời gian feature/sampling/update. Không ghi tensor
-feature pool vào JSON. CSV giữ accuracy, train/acquisition/evaluation timing,
+checkpoint.pt và acquisition_history.json cho acquisition/OCIL. Neural acquisition
+lưu reward, baseline, trajectory và update metrics; OCIL lưu selected indices,
+utility/positive fraction và classifier update. Không ghi tensor feature pool vào
+JSON. CSV giữ accuracy, train/acquisition/evaluation timing,
 labels_train/labels_val/labels_total.
 
 Checkpoint chỉ ở round hoàn tất: classifier, pool, RNG, acquisition network,
