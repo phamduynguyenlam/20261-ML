@@ -1,84 +1,132 @@
-"""Plot OCIL test accuracy by acquisition round and save it as a PDF."""
+"""Plot mean test accuracy and standard deviation for MNIST runs."""
 import argparse
 import json
+import math
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import pandas as pd
+from matplotlib.ticker import MaxNLocator
 
 
 DEFAULT_RESULTS = [
-    Path('results/mnist_ocil_seed0'),
-    Path('results/mnist_ocil_seed1'),
-    Path('results/mnist_ocil_seed2'),
+    Path('results/overnight'),
+    Path('results/mnist_ocil_entropy_loo'),
 ]
 CONFIG_KEYS = (
-    'data', 'did', 'model', 'nStart', 'nQuery', 'nEnd', 'trunc', 'nEmb',
-    'lr', 'aug', 'max_epochs', 'dropout', 'val_per_round', 'ocil_hidden',
-    'ocil_lr', 'ocil_epochs', 'ocil_replay_size', 'ocil_minibatch',
-    'ocil_warmup_rounds', 'ocil_target', 'ocil_floor', 'ocil_exploration',
-    'ocil_selection', 'ocil_use_labeled_distance',
+    'data', 'did', 'model', 'nStart', 'nQuery', 'nEnd', 'rounds', 'trunc',
+    'nEmb', 'lr', 'aug', 'max_epochs', 'dropout', 'n_drop',
+    'joint_samples', 'workers', 'rng_protocol',
 )
+ALGORITHM_LABELS = {
+    'rand': 'Random',
+    'entropy': 'Entropy',
+    'bald': 'BALD',
+    'badge': 'BADGE',
+    'coreset': 'CoreSet',
+    'batchbald': 'BatchBALD',
+    'ocil': 'OCIL',
+}
+ALGORITHM_COLORS = {
+    'rand': '#7f7f7f',
+    'entropy': '#ff7f0e',
+    'bald': '#2ca02c',
+    'badge': '#9467bd',
+    'coreset': '#d62728',
+    'batchbald': '#8c564b',
+    'ocil': '#1f77b4',
+}
+ALGORITHM_ORDER = ('ocil', 'bald', 'coreset', 'entropy', 'rand', 'batchbald')
+EXCLUDED_ALGORITHMS = {'badge'}
 
 
-def load_runs(result_dirs):
+def load_runs(result_roots):
+    config_paths = []
+    for root in result_roots:
+        if root.is_file() and root.name == 'config.json':
+            config_paths.append(root)
+        elif (root / 'config.json').is_file():
+            config_paths.append(root / 'config.json')
+        elif root.is_dir():
+            config_paths.extend(root.rglob('config.json'))
+    config_paths = sorted(set(path.resolve() for path in config_paths))
+    if not config_paths:
+        raise ValueError('No config.json files found in the results directories')
+
     frames = []
     settings = None
-    seen_seeds = set()
+    seen_runs = set()
     expected_rounds = None
     expected_budgets = None
 
-    for result_dir in result_dirs:
+    for config_path in config_paths:
+        result_dir = config_path.parent
         metrics_path = result_dir / 'metrics.csv'
-        config_path = result_dir / 'config.json'
-        if not metrics_path.is_file() or not config_path.is_file():
-            raise ValueError(f'{result_dir} must contain metrics.csv and config.json')
+        if not metrics_path.is_file():
+            raise ValueError(f'{result_dir} is missing metrics.csv')
         config = json.loads(config_path.read_text(encoding='utf-8'))
-        if config.get('alg') != 'ocil':
-            raise ValueError(f'{result_dir} is not an OCIL run')
+        algorithm = config.get('alg')
+        if algorithm not in ALGORITHM_LABELS:
+            raise ValueError(f'{result_dir} has unsupported algorithm {algorithm!r}')
         current_settings = {key: config.get(key) for key in CONFIG_KEYS}
+        current_settings['val_per_round'] = config.get('val_per_round') or 0
         if settings is None:
             settings = current_settings
         elif current_settings != settings:
-            raise ValueError('OCIL runs have different experiment configurations')
+            raise ValueError('Runs have different dataset or training configurations')
 
         seed = int(config['seed'])
-        if seed in seen_seeds:
-            raise ValueError(f'Duplicate OCIL seed: {seed}')
-        seen_seeds.add(seed)
+        run_key = (algorithm, seed)
+        if run_key in seen_runs:
+            raise ValueError(f'Duplicate run for {algorithm}, seed {seed}')
+        seen_runs.add(run_key)
 
         metrics = pd.read_csv(metrics_path)
-        required = {'round', 'labels_total', 'accuracy'}
+        required = {'round', 'accuracy'}
         if not required.issubset(metrics.columns):
             raise ValueError(f'{metrics_path} is missing required metric columns')
         if metrics['round'].duplicated().any():
             raise ValueError(f'{metrics_path} contains duplicate rounds')
         rounds = metrics['round'].astype(int).tolist()
-        budgets = metrics['labels_total'].astype(int).tolist()
+        budget_column = 'labels_total' if 'labels_total' in metrics else 'labeled'
+        if budget_column not in metrics:
+            raise ValueError(f'{metrics_path} is missing a labeled-budget column')
+        budgets = metrics[budget_column].astype(int).tolist()
         if expected_rounds is None:
             expected_rounds, expected_budgets = rounds, budgets
         elif rounds != expected_rounds or budgets != expected_budgets:
-            raise ValueError('OCIL runs do not cover the same rounds and label budgets')
+            raise ValueError('Runs do not cover the same rounds and label budgets')
         accuracy = pd.to_numeric(metrics['accuracy'], errors='raise')
         if not accuracy.between(0, 1).all():
             raise ValueError(f'{metrics_path} contains accuracy outside [0, 1]')
         frames.append(pd.DataFrame({
+            'algorithm': algorithm,
+            'seed': seed,
             'round': rounds,
             'labels_total': budgets,
             'accuracy_percent': accuracy.to_numpy() * 100,
-            'seed': seed,
         }))
 
-    if not frames:
-        raise ValueError('Provide at least one OCIL results directory')
-    return pd.concat(frames, ignore_index=True), settings
+    frame = pd.concat(frames, ignore_index=True)
+    seed_sets = frame.groupby('algorithm')['seed'].agg(lambda values: set(values))
+    if any(seeds != seed_sets.iloc[0] for seeds in seed_sets.iloc[1:]):
+        raise ValueError('Algorithms do not have the same set of seeds')
+    return frame, settings
+
+
+def accuracy_axis_limits(summary):
+    lower = float((summary['mean'] - summary['std']).min())
+    lower_limit = max(0, math.floor(lower / 5) * 5)
+    if lower_limit >= 100:
+        lower_limit = 95
+    return lower_limit, 100
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         'results', nargs='*', type=Path,
-        help='OCIL run directories (default: the three MNIST seeds)',
+        help='result directories or run directories (default: comparable MNIST runs)',
     )
     parser.add_argument(
         '--output', type=Path,
@@ -89,35 +137,59 @@ def main(argv=None):
         '--no-show', action='store_true',
         help='save the PDF without opening a plot window',
     )
+    parser.add_argument(
+        '--round', type=int, default=None, metavar='N',
+        help='plot from round 0 through round N only',
+    )
     args = parser.parse_args(argv)
+    if args.round is not None and args.round < 0:
+        parser.error('--round must be nonnegative')
     result_dirs = args.results or DEFAULT_RESULTS
     try:
         frame, settings = load_runs(result_dirs)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         parser.error(str(error))
+    if args.round is not None:
+        frame = frame.loc[frame['round'] <= args.round]
+        if frame.empty:
+            parser.error(f'No results found at or before round {args.round}')
+    frame = frame.loc[~frame['algorithm'].isin(EXCLUDED_ALGORITHMS)]
+    if frame.empty:
+        parser.error('No plottable algorithms remain after excluding BADGE')
 
-    summary = frame.groupby('round')['accuracy_percent'].agg(['mean', 'std']).fillna(0)
+    summary = frame.groupby(['algorithm', 'round'])['accuracy_percent'].agg(
+        ['mean', 'std']
+    ).fillna(0)
+    last_round = int(frame['round'].max())
+    last_budget = int(
+        frame.loc[frame['round'] == last_round, 'labels_total'].iloc[0]
+    )
     fig, ax = plt.subplots(figsize=(9, 5.5))
-    for seed, rows in frame.groupby('seed'):
-        ax.plot(rows['round'], rows['accuracy_percent'], color='gray',
-                linewidth=0.9, alpha=0.45, marker='.', markersize=4,
-                label=f'Seed {seed}')
-    ax.plot(summary.index, summary['mean'], color='#1769aa', linewidth=2.2,
-            marker='o', markersize=3.5,
-            label=f"Mean ± std ({frame['seed'].nunique()} seeds)")
-    ax.fill_between(
-        summary.index,
-        summary['mean'] - summary['std'],
-        summary['mean'] + summary['std'],
-        color='#1769aa',
-        alpha=0.18,
-    )
+    available_algorithms = set(frame['algorithm'].unique())
+    for algorithm in ALGORITHM_ORDER:
+        if algorithm not in available_algorithms:
+            continue
+        rows = summary.loc[algorithm]
+        label = ALGORITHM_LABELS[algorithm]
+        ax.plot(rows.index, rows['mean'], marker='o', markersize=3.5,
+                linewidth=2, color=ALGORITHM_COLORS[algorithm], label=label)
+        ax.fill_between(
+            rows.index,
+            rows['mean'] - rows['std'],
+            rows['mean'] + rows['std'],
+            color=ALGORITHM_COLORS[algorithm],
+            alpha=0.15,
+        )
+    y_min, y_max = accuracy_axis_limits(summary)
     ax.set(
-        title=f"{settings['data']} OCIL test accuracy by acquisition round",
+        title=(f"{settings['data']} test accuracy by acquisition round"
+               if args.round is None else
+               f"{settings['data']} test accuracy through budget {last_budget}"),
         xlabel='Acquisition round (round 0 is the initial labeled set)',
-        ylabel='Test accuracy (%)',
-        ylim=(0, 100),
+        ylabel='Test accuracy (%) — mean ± std across seeds',
+        ylim=(y_min, y_max),
     )
+    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
     ax.grid(alpha=0.25)
     ax.legend()
     fig.tight_layout()

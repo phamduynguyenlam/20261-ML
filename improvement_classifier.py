@@ -1,9 +1,25 @@
 """Online classifier and replay buffer for conditional improvement learning."""
 from collections import deque
+import math
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+
+def improvement_targets_from_utilities(utilities, mode='median'):
+    if mode not in ('median', 'sign'):
+        raise ValueError(f'Unsupported improvement target mode: {mode}')
+    if utilities.ndim != 1:
+        raise ValueError('Expected a one-dimensional utility vector')
+    if not torch.isfinite(utilities).all():
+        raise FloatingPointError('Non-finite improvement utilities')
+    threshold = (
+        utilities.median()
+        if mode == 'median' and len(utilities)
+        else utilities.new_zeros(())
+    )
+    return (utilities > threshold).to(dtype=torch.float32)
 
 
 class ImprovementClassifier(nn.Module):
@@ -27,10 +43,37 @@ class ImprovementClassifier(nn.Module):
         return self(features).sigmoid()
 
 
-def compute_improvement_targets(embeddings, probabilities, labels, mode='median'):
-    """Estimate leave-one-out last-layer gradient alignment for a queried batch."""
-    if mode not in ('median', 'sign'):
-        raise ValueError(f'Unsupported improvement target mode: {mode}')
+def _virtual_partition_contributions(
+        augmented_embeddings, probabilities, labels, gradients,
+        train_indices, eval_indices, learning_rate):
+    """Return each train point's virtual one-step contribution on eval points."""
+    train_gradients = gradients[train_indices]
+    eval_embeddings = augmented_embeddings[eval_indices]
+    eval_labels = labels[eval_indices]
+    scale = learning_rate / len(train_indices)
+    base_logits = probabilities[eval_indices].clamp_min(
+        torch.finfo(probabilities.dtype).tiny
+    ).log()
+    updated_logits = base_logits - scale * (
+        eval_embeddings @ train_gradients.sum(dim=0).T
+    )
+    updated_loss = F.cross_entropy(updated_logits, eval_labels)
+    individual_logit_updates = scale * torch.einsum(
+        'icd,rd->irc', train_gradients, eval_embeddings
+    )
+    leave_one_out_logits = updated_logits.unsqueeze(0) + individual_logit_updates
+    leave_one_out_losses = F.cross_entropy(
+        leave_one_out_logits.reshape(-1, probabilities.shape[1]),
+        eval_labels.repeat(len(train_indices)),
+        reduction='none',
+    ).reshape(len(train_indices), len(eval_indices)).mean(dim=1)
+    return leave_one_out_losses - updated_loss
+
+
+@torch.no_grad()
+def compute_virtual_loo_utilities(
+        embeddings, probabilities, labels, learning_rate=0.01, repeats=3):
+    """Estimate queried-point utility by repeated virtual last-layer SGD splits."""
     if embeddings.ndim != 2 or probabilities.ndim != 2 or labels.ndim != 1:
         raise ValueError('Expected embeddings/probabilities matrices and a labels vector')
     batch_size, classes = probabilities.shape
@@ -38,26 +81,55 @@ def compute_improvement_targets(embeddings, probabilities, labels, mode='median'
         raise ValueError('Batch dimensions of embeddings, probabilities, and labels differ')
     if classes < 2:
         raise ValueError('At least two classes are required')
+    if not embeddings.is_floating_point() or not probabilities.is_floating_point():
+        raise ValueError('Embeddings and probabilities must be floating point')
+    if repeats < 1:
+        raise ValueError('LOO repeats must be positive')
+    if not math.isfinite(learning_rate) or learning_rate <= 0:
+        raise ValueError('Virtual learning rate must be finite and positive')
     if labels.numel() and ((labels < 0).any() or (labels >= classes).any()):
         raise ValueError('Label outside probability class range')
-    if not torch.isfinite(embeddings).all() or not torch.isfinite(probabilities).all():
-        raise FloatingPointError('Non-finite inputs for improvement targets')
+    if (not torch.isfinite(embeddings).all()
+            or not torch.isfinite(probabilities).all()):
+        raise FloatingPointError('Non-finite inputs for virtual LOO utilities')
     if (probabilities < 0).any():
         raise ValueError('Probabilities must be nonnegative')
-    if batch_size < 2:
-        return None, None
 
     labels = labels.to(device=probabilities.device, dtype=torch.long)
-    embeddings = embeddings.to(device=probabilities.device, dtype=probabilities.dtype)
-    residual = probabilities - F.one_hot(labels, num_classes=classes).to(probabilities.dtype)
-    gradients = (residual.unsqueeze(2) * embeddings.unsqueeze(1)).flatten(start_dim=1)
-    summed_gradient = gradients.sum(dim=0)
-    utilities = ((gradients * summed_gradient).sum(dim=1) - gradients.square().sum(dim=1)) / (batch_size - 1)
+    embeddings = embeddings.to(
+        device=probabilities.device, dtype=probabilities.dtype
+    )
+    if batch_size < 2:
+        return torch.zeros(batch_size, device=probabilities.device,
+                           dtype=probabilities.dtype)
+
+    augmented_embeddings = torch.cat((
+        embeddings,
+        torch.ones(batch_size, 1, device=embeddings.device,
+                   dtype=embeddings.dtype),
+    ), dim=1)
+    residual = probabilities - F.one_hot(labels, num_classes=classes).to(
+        probabilities.dtype
+    )
+    gradients = residual.unsqueeze(2) * augmented_embeddings.unsqueeze(1)
+    utilities = torch.zeros(batch_size, device=probabilities.device,
+                            dtype=probabilities.dtype)
+    for _ in range(repeats):
+        permutation = torch.randperm(batch_size, device=probabilities.device)
+        split = (batch_size + 1) // 2
+        train_indices, eval_indices = permutation[:split], permutation[split:]
+        utilities[train_indices] += _virtual_partition_contributions(
+            augmented_embeddings, probabilities, labels, gradients,
+            train_indices, eval_indices, learning_rate,
+        )
+        utilities[eval_indices] += _virtual_partition_contributions(
+            augmented_embeddings, probabilities, labels, gradients,
+            eval_indices, train_indices, learning_rate,
+        )
+    utilities /= repeats
     if not torch.isfinite(utilities).all():
-        raise FloatingPointError('Non-finite improvement utilities')
-    threshold = utilities.median() if mode == 'median' else utilities.new_zeros(())
-    targets = (utilities > threshold).to(dtype=torch.float32)
-    return utilities, targets
+        raise FloatingPointError('Non-finite virtual LOO utilities')
+    return utilities
 
 
 class ImprovementReplayBuffer:

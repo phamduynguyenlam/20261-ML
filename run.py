@@ -69,12 +69,45 @@ def main(argv=None):
     parser.add_argument('--ocil-replay-size', type=int, default=2048)
     parser.add_argument('--ocil-minibatch', type=int, default=64)
     parser.add_argument('--ocil-warmup-rounds', type=int, default=3)
-    parser.add_argument('--ocil-target', choices=['median', 'sign'], default='median')
+    parser.add_argument('--ocil-prior', choices=['badge', 'entropy'], default=None,
+                        help='acquisition prior (default: entropy)')
+    parser.add_argument('--ocil-guidance-power', type=float, default=None,
+                        help='power applied to classifier guidance (default: 1.0)')
+    parser.add_argument('--ocil-virtual-lr', type=float, default=None,
+                        help='virtual last-layer SGD learning rate (default: 0.01)')
+    parser.add_argument('--ocil-loo-repeats', type=int, default=None,
+                        help='random LOO partitions to average (default: 3)')
+    parser.add_argument('--ocil-target', choices=['median', 'sign'], default=None,
+                        help='binary target rule (default: sign)')
     parser.add_argument('--ocil-floor', type=float, default=0.2)
     parser.add_argument('--ocil-exploration', type=float, default=0.1)
     parser.add_argument('--ocil-selection', choices=['badge'], default='badge')
     parser.add_argument('--ocil-use-labeled-distance', type=int, choices=[0, 1], default=1)
     opts = parser.parse_args(argv)
+    saved_checkpoint = None
+    saved_config = {}
+    if opts.resume:
+        saved_checkpoint = torch.load(opts.resume, map_location='cpu', weights_only=False)
+        saved_config = saved_checkpoint.get('config', {})
+    opts.ocil_prior = opts.ocil_prior or saved_config.get('ocil_prior', 'entropy')
+    opts.ocil_utility = 'loo'
+    opts.ocil_guidance_power = (
+        opts.ocil_guidance_power if opts.ocil_guidance_power is not None
+        else saved_config.get('ocil_guidance_power', 1.0)
+    )
+    opts.ocil_virtual_lr = (
+        opts.ocil_virtual_lr if opts.ocil_virtual_lr is not None
+        else saved_config.get('ocil_virtual_lr', 0.01)
+    )
+    opts.ocil_loo_repeats = (
+        opts.ocil_loo_repeats if opts.ocil_loo_repeats is not None
+        else saved_config.get('ocil_loo_repeats', 3)
+    )
+    if opts.ocil_target is None:
+        opts.ocil_target = saved_config.get(
+            'ocil_target',
+            'median' if opts.alg != 'ocil' else 'sign',
+        )
     defaults = (500, 500, 5000) if opts.did == 0 and opts.data == 'CIFAR10' else (100, 100, 1000)
     if opts.alg == 'acquisition' and opts.did == 0 and opts.data == 'MNIST':
         defaults = (100, 20, 1000)
@@ -113,7 +146,11 @@ def main(argv=None):
             or not math.isfinite(opts.ocil_lr) or opts.ocil_lr <= 0
             or not math.isfinite(opts.ocil_floor) or not 0 <= opts.ocil_floor <= 1
             or not math.isfinite(opts.ocil_exploration)
-            or not 0 <= opts.ocil_exploration <= 1):
+            or not 0 <= opts.ocil_exploration <= 1
+            or not math.isfinite(opts.ocil_guidance_power)
+            or opts.ocil_guidance_power < 0
+            or not math.isfinite(opts.ocil_virtual_lr)
+            or opts.ocil_virtual_lr <= 0 or opts.ocil_loo_repeats < 1):
         parser.error('Invalid OCIL hyperparameters')
     if opts.device == 'cuda' and not torch.cuda.is_available():
         parser.error('CUDA is unavailable; use --device cpu or auto')
@@ -244,6 +281,11 @@ def main(argv=None):
     args['ocil_lr'] = opts.ocil_lr
     args['ocil_hidden'] = opts.ocil_hidden
     args['ocil_replay_size'] = opts.ocil_replay_size
+    args['ocil_prior'] = opts.ocil_prior
+    args['ocil_utility'] = opts.ocil_utility
+    args['ocil_guidance_power'] = opts.ocil_guidance_power
+    args['ocil_virtual_lr'] = opts.ocil_virtual_lr
+    args['ocil_loo_repeats'] = opts.ocil_loo_repeats
     if opts.max_epochs is not None:
         args['max_epochs'] = opts.max_epochs
     args['loader_tr_args']['num_workers'] = opts.workers
@@ -377,7 +419,7 @@ def main(argv=None):
     elif opts.alg == 'ocil':
         acquisition_history = []
     if opts.resume:
-        saved = torch.load(opts.resume, map_location='cpu', weights_only=False)
+        saved = saved_checkpoint
         validate_resume(saved, config, fingerprint)
         if pool_state is not None:
             if saved.get('pool_state') is None:
@@ -534,6 +576,12 @@ def main(argv=None):
                             sampling_seconds=sampling_seconds, policy_update_seconds=policy_update_seconds))
         if improvement_state is not None:
             history[-1]['improvement_update_seconds'] = improvement_update_seconds
+            if improvement_details is not None:
+                for key in (
+                        'utility_mean', 'utility_std', 'positive_utility_fraction',
+                        'pre_update_auroc', 'classifier_score_mean',
+                        'classifier_score_std', 'contribution_seconds'):
+                    history[-1][f'ocil_{key}'] = improvement_details[key]
         if policy is not None and rd > 0:
             metrics = dict(reward=reward, baseline_before=policy.baseline, baseline_after=policy.baseline,
                            advantage=None, trajectory_log_probability=(float(trajectory.log_probs.sum())

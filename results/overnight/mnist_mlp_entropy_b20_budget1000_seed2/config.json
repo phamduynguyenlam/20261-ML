@@ -7,7 +7,7 @@
   "data": "MNIST",
   "nQuery": 20,
   "nStart": 100,
-  "nEnd": 1000,
+  "nEnd": 500,
   "nEmb": 128,
   "rounds": 0,
   "trunc": 10000,

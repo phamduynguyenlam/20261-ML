@@ -4,28 +4,37 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from matplotlib.axes import Axes
+import pandas as pd
+
 import plot
 
 
 class OcilPlotTests(unittest.TestCase):
-    def test_saves_pdf_and_opens_window_by_default(self):
+    def test_plots_algorithm_means_std_round_limit_and_pdf(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            runs = []
-            for seed, scores in ((0, [0.7, 0.8]), (1, [0.6, 0.9])):
-                result_dir = root / f'seed{seed}'
+            runs = [
+                ('badge', 0, [0.95, 0.96]),
+                ('badge', 1, [0.97, 0.98]),
+                ('bald', 0, [0.4, 0.7]),
+                ('bald', 1, [0.6, 0.8]),
+                ('rand', 0, [0.5, 0.7]),
+                ('rand', 1, [0.7, 0.9]),
+                ('ocil', 0, [0.7, 0.8]),
+                ('ocil', 1, [0.9, 0.9]),
+            ]
+            for algorithm, seed, scores in runs:
+                result_dir = root / f'{algorithm}_seed{seed}'
                 result_dir.mkdir()
                 config = {
-                    'alg': 'ocil', 'data': 'MNIST', 'seed': seed,
+                    'alg': algorithm, 'data': 'MNIST', 'seed': seed,
                     'model': 'mlp', 'nStart': 2, 'nQuery': 1, 'nEnd': 3,
                     'trunc': -1, 'nEmb': 8, 'lr': 0.001, 'aug': 0,
-                    'max_epochs': 1, 'dropout': 0.5, 'val_per_round': 0,
-                    'ocil_hidden': 32, 'ocil_lr': 0.001, 'ocil_epochs': 1,
-                    'ocil_replay_size': 8, 'ocil_minibatch': 2,
-                    'ocil_warmup_rounds': 1, 'ocil_target': 'median',
-                    'ocil_floor': 0.2, 'ocil_exploration': 0.1,
-                    'ocil_selection': 'badge',
-                    'ocil_use_labeled_distance': 0,
+                    'max_epochs': 1, 'dropout': 0.5,
+                    'val_per_round': None if algorithm in ('rand', 'badge') else 0,
+                    'rounds': 0, 'n_drop': 20, 'joint_samples': 1000,
+                    'workers': 0, 'rng_protocol': 'isolated-acquisition-v1',
                 }
                 (result_dir / 'config.json').write_text(
                     json.dumps(config), encoding='utf-8'
@@ -35,13 +44,65 @@ class OcilPlotTests(unittest.TestCase):
                     f'0,2,{scores[0]}\n1,3,{scores[1]}\n',
                     encoding='utf-8',
                 )
-                runs.append(str(result_dir))
 
             output = root / 'accuracy.pdf'
-            with patch('matplotlib.pyplot.show') as show:
-                plot.main([*runs, '--output', str(output)])
+            plotted_lines = []
+            plotted_colors = []
+            plotted_labels = []
+            bands = []
+            plotted_titles = []
+            plotted_xticks = []
+            original_plot = Axes.plot
+            original_fill_between = Axes.fill_between
+            original_set = Axes.set
+
+            def capture_lines(axes, x_values, y_values, *args, **kwargs):
+                plotted_lines.append((list(x_values), list(y_values)))
+                plotted_colors.append(kwargs.get('color'))
+                plotted_labels.append(kwargs.get('label'))
+                return original_plot(axes, x_values, *args, **kwargs)
+
+            def capture_bands(axes, x_values, lower, upper, *args, **kwargs):
+                bands.append((list(lower), list(upper), kwargs.get('color')))
+                return original_fill_between(
+                    axes, x_values, lower, upper, *args, **kwargs
+                )
+
+            def capture_set(axes, *args, **kwargs):
+                if 'title' in kwargs:
+                    plotted_titles.append(kwargs['title'])
+                return original_set(axes, *args, **kwargs)
+
+            def capture_show(*args, **kwargs):
+                plotted_xticks.extend(plot.plt.gcf().axes[0].get_xticks())
+
+            with patch.object(Axes, 'plot', capture_lines), \
+                    patch.object(Axes, 'fill_between', capture_bands), \
+                    patch.object(Axes, 'set', capture_set), \
+                    patch('matplotlib.pyplot.show', side_effect=capture_show) as show:
+                plot.main([str(root), '--output', str(output), '--round', '1'])
 
             show.assert_called_once_with(block=True)
+            self.assertEqual(plotted_lines, [
+                ([0, 1], [80.0, 85.0]),
+                ([0, 1], [50.0, 75.0]),
+                ([0, 1], [60.0, 80.0]),
+            ])
+            self.assertEqual(plotted_labels, ['OCIL', 'BALD', 'Random'])
+            self.assertEqual(
+                plotted_titles, ['MNIST test accuracy through budget 3']
+            )
+            self.assertTrue(plotted_xticks)
+            self.assertTrue(all(float(tick).is_integer() for tick in plotted_xticks))
+            self.assertEqual(plotted_colors[0], plot.ALGORITHM_COLORS['ocil'])
+            self.assertEqual(bands[0][2], plot.ALGORITHM_COLORS['ocil'])
+            self.assertEqual(bands[1][2], plot.ALGORITHM_COLORS['bald'])
+            self.assertEqual(len(bands), 3)
+            self.assertAlmostEqual(bands[2][0][0], 60 - 10 * 2 ** 0.5)
+            self.assertAlmostEqual(bands[2][1][0], 60 + 10 * 2 ** 0.5)
+            self.assertEqual(plot.accuracy_axis_limits(
+                pd.DataFrame({'mean': [60.0], 'std': [1.0]})
+            ), (55, 100))
             self.assertTrue(output.is_file())
             self.assertTrue(output.read_bytes().startswith(b'%PDF'))
 

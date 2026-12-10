@@ -318,6 +318,9 @@ class PipelineTests(unittest.TestCase):
         first, directory = self.execute(
             'ocil-resumed', 'ocil', [*common, '--rounds', '1']
         )
+        self.assertEqual(full['config']['ocil_prior'], 'entropy')
+        self.assertEqual(full['config']['ocil_utility'], 'loo')
+        self.assertEqual(full['config']['ocil_target'], 'sign')
         self.assertEqual(first['improvement_state']['completed_rounds'], 1)
         resumed, resumed_directory = self.execute(
             'ocil-resumed', 'ocil',
@@ -339,24 +342,46 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(expected['accuracy'], actual['accuracy'])
         self.assertTrue((resumed_directory / 'acquisition_history.json').exists())
         self.assertIn('improvement_update_seconds', full['history'][-1])
+        for key in ('ocil_utility_mean', 'ocil_utility_std',
+                    'ocil_positive_utility_fraction', 'ocil_pre_update_auroc',
+                    'ocil_classifier_score_mean', 'ocil_classifier_score_std',
+                    'ocil_contribution_seconds'):
+            self.assertIn(key, pd.read_csv(resumed_directory / 'metrics.csv').columns)
+
+    def test_ocil_rejects_legacy_alignment_checkpoint(self):
+        _, directory = self.execute(
+            'ocil-legacy', 'ocil', ['--nEnd', '14', '--rounds', '1'],
+        )
+        checkpoint_path = directory / 'checkpoint.pt'
+        checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+        checkpoint['config'].pop('ocil_utility')
+        checkpoint['config']['ocil_target'] = 'median'
+        torch.save(checkpoint, checkpoint_path)
+
+        with self.assertRaisesRegex(ValueError, 'ocil_utility'):
+            self.execute(
+                'ocil-legacy', 'ocil',
+                ['--nEnd', '14', '--rounds', '2', '--resume', str(checkpoint_path)],
+            )
 
     def test_ocil_does_not_read_unqueried_pool_labels(self):
         X, Y, X_test, Y_test = self.data
-        initial = np.arange(len(Y))
-        np.random.default_rng(7).shuffle(initial)
+        options = [
+            '--nEnd', '14', '--rounds', '2', '--trunc', '-1',
+            '--ocil-use-labeled-distance', '0',
+            '--ocil-warmup-rounds', '1', '--ocil-epochs', '1',
+        ]
+        original, _ = self.execute('ocil-labels-original', 'ocil', options)
+        revealed_before_second_query = (
+            original['selections'][0] + original['selections'][1]
+        )
         unlabeled = np.ones(len(Y), dtype=bool)
-        unlabeled[initial[:6]] = False
+        unlabeled[revealed_before_second_query] = False
         changed_labels = Y.clone()
         changed_labels[torch.as_tensor(unlabeled)] = (
             changed_labels[torch.as_tensor(unlabeled)] + 3
         ) % 10
         changed_data = (X, changed_labels, X_test, Y_test)
-        options = [
-            '--nEnd', '10', '--rounds', '1',
-            '--ocil-use-labeled-distance', '0',
-            '--ocil-warmup-rounds', '1', '--ocil-epochs', '1',
-        ]
-        original, _ = self.execute('ocil-labels-original', 'ocil', options)
         changed, _ = self.execute(
             'ocil-labels-changed', 'ocil', options, changed_data
         )
@@ -373,7 +398,7 @@ class PipelineTests(unittest.TestCase):
         warmup, _ = self.execute(
             'ocil-warmup', 'ocil',
             ['--nEnd', '10', '--rounds', '1',
-             '--ocil-warmup-rounds', '3'],
+             '--ocil-prior', 'badge', '--ocil-warmup-rounds', '3'],
         )
         self.assertEqual(baseline['selections'][1], warmup['selections'][1])
 
@@ -388,6 +413,26 @@ class PipelineTests(unittest.TestCase):
         command = subprocess_run.call_args.args[0]
         self.assertEqual(command[command.index('--aug') + 1], '1')
         self.assertEqual(command[command.index('--val-per-round') + 1], '0')
+
+    def test_runner_forwards_new_ocil_options(self):
+        from scripts import run_experiments
+
+        with patch('sys.argv', [
+            'run_experiments.py', '--algorithms', 'ocil', '--seeds', '0',
+            '--ocil-prior', 'entropy',
+            '--ocil-guidance-power', '2', '--ocil-virtual-lr', '0.03',
+            '--ocil-loo-repeats', '5', '--ocil-target', 'median',
+        ]), patch.object(run_experiments.subprocess, 'run') as subprocess_run:
+            run_experiments.main()
+        command = subprocess_run.call_args.args[0]
+        for flag, value in (
+                ('--ocil-prior', 'entropy'),
+                ('--ocil-guidance-power', '2.0'),
+                ('--ocil-virtual-lr', '0.03'),
+                ('--ocil-loo-repeats', '5'),
+                ('--ocil-target', 'median')):
+            self.assertEqual(command[command.index(flag) + 1], value)
+        self.assertNotIn('--ocil-utility', command)
         self.assertEqual(command[command.index('--trunc') + 1], '10000')
 
     def test_default_truncation_limits_dataset_to_10000(self):

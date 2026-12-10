@@ -61,16 +61,28 @@ tính feature bằng classifier mới. Snapshot/graph không giữ qua round ho�
 `--alg ocil` thêm acquisition classifier độc lập với policy `acquisition`.
 Classifier nhận probabilities, uncertainty/confidence, pseudo-gradient và norm
 của embedding, khoảng cách cosine tối thiểu tới labeled set, cùng learning state.
-Sau mỗi batch query, OCIL dùng nhãn vừa mở để tính leave-one-out alignment giữa
-các last-layer gradients; target mặc định là utility lớn hơn median trong batch.
-Các feature/target được giữ trong replay buffer hữu hạn và classifier học bằng BCE.
+`--ocil-prior entropy` (mặc định) dùng predictive entropy làm sampling weight;
+`--ocil-prior badge` giữ lấy mẫu BADGE tuần tự theo squared gradient distance và
+first-center selection.
+Sau warm-up, cả hai prior được điều chỉnh theo
+`a_prior * [floor + (1-floor) * Cφ]^guidance_power`, rồi trộn uniform exploration.
+Mặc định `--ocil-guidance-power 1.0`; warm-up chỉ dùng prior, không dùng
+classifier guidance hay exploration.
 
-Ba acquisition round đầu mặc định dùng BADGE thuần để thu thập supervision. Sau
-warm-up, classifier điều chỉnh xác suất BADGE bằng probability floor `0.2` và
-uniform exploration `0.1`; center đầu tiên vẫn chọn như BADGE. OCIL không dùng
-validation labels, PPO hay MC Dropout và yêu cầu `--val-per-round 0`. Chỉ nhãn của
-các điểm đã query được đưa vào target; nhãn toàn bộ unlabeled pool không được đọc.
-Checkpoint lưu classifier, optimizer, replay buffer và số round để resume chính xác.
+OCIL luôn ước lượng đóng góp bằng ba lần chia batch ngẫu nhiên
+(`--ocil-loo-repeats 3`), virtual SGD với `--ocil-virtual-lr 0.01` trên last layer
+có bias, rồi đánh giá cross-entropy trên phần held-out;
+không cập nhật task classifier để tính utility. Target mặc định là `sign`; có thể
+chọn `median` bằng `--ocil-target`. Các feature/target được giữ trong replay
+buffer hữu hạn và acquisition classifier tiếp tục train BCE.
+Log OCIL gồm utility mean/std, positive-utility fraction, pre-update AUROC,
+classifier score mean/std và contribution time.
+
+OCIL không dùng validation labels, PPO hay MC Dropout và yêu cầu
+`--val-per-round 0`. Chỉ nhãn của các điểm đã query được đưa vào utility; nhãn
+unlabeled pool không được đọc. Checkpoint lưu classifier, optimizer, replay buffer
+và số round để resume. Checkpoint cũ dùng nhãn gradient-alignment không tương thích
+với LOO và cần chạy trong thư mục output mới.
 
 Ví dụ smoke MNIST:
 

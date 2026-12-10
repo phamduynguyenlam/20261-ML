@@ -39,7 +39,16 @@ def main():
     parser.add_argument('--ocil-replay-size', type=int, default=2048)
     parser.add_argument('--ocil-minibatch', type=int, default=64)
     parser.add_argument('--ocil-warmup-rounds', type=int, default=3)
-    parser.add_argument('--ocil-target', choices=['median', 'sign'], default='median')
+    parser.add_argument('--ocil-prior', choices=['badge', 'entropy'], default=None,
+                        help='acquisition prior (default: entropy)')
+    parser.add_argument('--ocil-guidance-power', type=float, default=None,
+                        help='power applied to classifier guidance (default: 1.0)')
+    parser.add_argument('--ocil-virtual-lr', type=float, default=None,
+                        help='virtual last-layer SGD learning rate (default: 0.01)')
+    parser.add_argument('--ocil-loo-repeats', type=int, default=None,
+                        help='random LOO partitions to average (default: 3)')
+    parser.add_argument('--ocil-target', choices=['median', 'sign'], default=None,
+                        help='binary target rule (default: sign)')
     parser.add_argument('--ocil-floor', type=float, default=0.2)
     parser.add_argument('--ocil-exploration', type=float, default=0.1)
     parser.add_argument('--ocil-selection', choices=['badge'], default='badge')
@@ -78,6 +87,14 @@ def main():
             or not math.isfinite(args.ocil_exploration)
             or not 0 <= args.ocil_exploration <= 1):
         parser.error('Invalid OCIL hyperparameters')
+    if ((args.ocil_guidance_power is not None
+         and (not math.isfinite(args.ocil_guidance_power)
+              or args.ocil_guidance_power < 0))
+            or (args.ocil_virtual_lr is not None
+                and (not math.isfinite(args.ocil_virtual_lr)
+                     or args.ocil_virtual_lr <= 0))
+            or (args.ocil_loo_repeats is not None and args.ocil_loo_repeats < 1)):
+        parser.error('Invalid OCIL guidance/virtual-utility hyperparameters')
     if args.aug is None:
         args.aug = int(args.data == 'CIFAR10')
     root = Path(__file__).resolve().parents[1]
@@ -102,12 +119,19 @@ def main():
                        '--ocil-replay-size', str(args.ocil_replay_size),
                        '--ocil-minibatch', str(args.ocil_minibatch),
                        '--ocil-warmup-rounds', str(args.ocil_warmup_rounds),
-                       '--ocil-target', args.ocil_target,
                        '--ocil-floor', str(args.ocil_floor),
                        '--ocil-exploration', str(args.ocil_exploration),
                        '--ocil-selection', args.ocil_selection,
                        '--ocil-use-labeled-distance', str(args.ocil_use_labeled_distance),
                        '--path', str(args.path.resolve()), '--output', str(output)]
+            for flag, value in (
+                    ('--ocil-prior', args.ocil_prior),
+                    ('--ocil-guidance-power', args.ocil_guidance_power),
+                    ('--ocil-virtual-lr', args.ocil_virtual_lr),
+                    ('--ocil-loo-repeats', args.ocil_loo_repeats),
+                    ('--ocil-target', args.ocil_target)):
+                if value is not None:
+                    command.extend([flag, str(value)])
             checkpoint = output / 'checkpoint.pt'
             if args.resume and checkpoint.exists():
                 command += ['--resume', str(checkpoint)]

@@ -1,14 +1,17 @@
-"""Online Conditional Improvement Learning with BADGE-guided sampling."""
+"""Online Conditional Improvement Learning with classifier-guided priors."""
 import math
+import time
 
 import numpy as np
 import torch
 from torch.nn import functional as F
+from sklearn.metrics import roc_auc_score
 
 from improvement_classifier import (
     ImprovementClassifier,
     ImprovementReplayBuffer,
-    compute_improvement_targets,
+    compute_virtual_loo_utilities,
+    improvement_targets_from_utilities,
 )
 from .badge_sampling import distance
 from .strategy import Strategy
@@ -19,11 +22,16 @@ class ConditionalImprovementStrategy(Strategy):
 
     def __init__(self, X, Y, idxs_lb, net, handler, args):
         super().__init__(X, Y, idxs_lb, net, handler, args)
-        self.target_mode = args['ocil_target']
+        self.prior = args.get('ocil_prior', 'entropy')
+        self.utility_mode = 'loo'
+        self.target_mode = args.get('ocil_target', 'sign')
         self.warmup_rounds = args['ocil_warmup_rounds']
         self.use_labeled_distance = bool(args['ocil_use_labeled_distance'])
         self.floor = args['ocil_floor']
         self.exploration = args['ocil_exploration']
+        self.guidance_power = args.get('ocil_guidance_power', 1.0)
+        self.virtual_learning_rate = args.get('ocil_virtual_lr', 0.01)
+        self.loo_repeats = args.get('ocil_loo_repeats', 3)
         self.epochs = args['ocil_epochs']
         self.minibatch = args['ocil_minibatch']
         self.learning_rate = args['ocil_lr']
@@ -123,7 +131,41 @@ class ConditionalImprovementStrategy(Strategy):
             raise FloatingPointError('Invalid OCIL feature snapshot')
         return indices, features, candidate_embeddings, candidate_probabilities
 
-    def _badge_select(self, probabilities, embeddings, scores, n, guided):
+    def _select_with_prior(self, probabilities, embeddings, entropy, scores, n, guided):
+        def draw(available, prior_weights):
+            weights = np.asarray(prior_weights, dtype=np.float64).copy()
+            if not np.isfinite(weights).all() or not np.isfinite(weights.sum()):
+                raise FloatingPointError('Invalid OCIL acquisition-prior weights')
+            if weights.sum() <= 0:
+                sampling_probabilities = np.full(len(available), 1.0 / len(available))
+            else:
+                if guided:
+                    guidance = self.floor + (1.0 - self.floor) * scores[available]
+                    weights *= np.power(guidance, self.guidance_power)
+                total = weights.sum()
+                if not np.isfinite(weights).all() or not np.isfinite(total):
+                    raise FloatingPointError('Invalid OCIL guided sampling weights')
+                sampling_probabilities = (
+                    np.full(len(available), 1.0 / len(available))
+                    if total <= 0 else weights / total
+                )
+            if guided:
+                sampling_probabilities = (
+                    (1.0 - self.exploration) * sampling_probabilities
+                    + self.exploration / len(available)
+                )
+            return int(np.random.choice(available, p=sampling_probabilities))
+
+        if self.prior == 'entropy':
+            selected = []
+            available_mask = np.ones(len(probabilities), dtype=bool)
+            for _ in range(n):
+                available = np.flatnonzero(available_mask)
+                chosen = draw(available, entropy[available])
+                selected.append(chosen)
+                available_mask[chosen] = False
+            return np.asarray(selected, dtype=np.int64)
+
         residual = probabilities.copy()
         predicted = residual.argmax(axis=1)
         residual[np.arange(len(residual)), predicted] -= 1.0
@@ -149,21 +191,7 @@ class ConditionalImprovementStrategy(Strategy):
             available = np.flatnonzero(available_mask)
             if len(available) == 0:
                 raise RuntimeError('BADGE selection exhausted candidates unexpectedly')
-            weights = distances[available] ** 2
-            if guided:
-                weights *= self.floor + (1.0 - self.floor) * scores[available]
-            if not np.isfinite(weights).all() or not np.isfinite(weights.sum()):
-                raise FloatingPointError('Invalid OCIL BADGE sampling weights')
-            if weights.sum() <= 0:
-                probabilities_for_sampling = np.full(len(available), 1.0 / len(available))
-            else:
-                probabilities_for_sampling = weights / weights.sum()
-            if guided:
-                probabilities_for_sampling = (
-                    (1.0 - self.exploration) * probabilities_for_sampling
-                    + self.exploration / len(available)
-                )
-            chosen = int(np.random.choice(available, p=probabilities_for_sampling))
+            chosen = draw(available, distances[available] ** 2)
             selected.append(chosen)
             centers.append(((residual[chosen], residual_norm[chosen]),
                             (embeddings[chosen], embedding_norm[chosen])))
@@ -180,17 +208,18 @@ class ConditionalImprovementStrategy(Strategy):
         )
         guided = (self.completed_rounds >= self.warmup_rounds
                   and self.update_count > 0)
-        scores = np.zeros(len(indices), dtype=np.float64)
-        if guided:
-            predicted_scores = self.improvement_classifier.predict(
-                features.to(self.device)
-            )
-            scores = predicted_scores.detach().cpu().numpy().astype(np.float64)
-            if not np.isfinite(scores).all():
-                raise FloatingPointError('Non-finite OCIL improvement probabilities')
+        predicted_scores = self.improvement_classifier.predict(
+            features.to(self.device)
+        ).detach().cpu().numpy().astype(np.float64)
+        if not np.isfinite(predicted_scores).all():
+            raise FloatingPointError('Non-finite OCIL improvement probabilities')
+        scores = predicted_scores if guided else np.zeros(len(indices), dtype=np.float64)
+        entropy = -torch.special.xlogy(probabilities, probabilities).sum(1)
 
-        selected_offsets = self._badge_select(
-            probabilities.numpy(), embeddings.numpy(), scores, n, guided
+        selected_offsets = self._select_with_prior(
+            probabilities.numpy(), embeddings.numpy(),
+            entropy.detach().cpu().numpy().astype(np.float64),
+            scores, n, guided,
         )
         selected_indices = indices[selected_offsets]
         self.pending_snapshot = {
@@ -198,6 +227,9 @@ class ConditionalImprovementStrategy(Strategy):
             'embeddings': embeddings[selected_offsets].detach().clone(),
             'probabilities': probabilities[selected_offsets].detach().clone(),
             'features': features[selected_offsets].detach().clone(),
+            'classifier_scores': torch.as_tensor(
+                predicted_scores[selected_offsets], dtype=torch.float32
+            ),
         }
         return selected_indices
 
@@ -234,29 +266,53 @@ class ConditionalImprovementStrategy(Strategy):
         labels = torch.as_tensor(true_labels, dtype=torch.long).reshape(-1)
         if len(labels) != len(queried_indices):
             raise ValueError('Observed labels do not match the queried batch size')
-        utilities, targets = compute_improvement_targets(
+        contribution_started = time.perf_counter()
+        utilities = compute_virtual_loo_utilities(
             self.pending_snapshot['embeddings'],
             self.pending_snapshot['probabilities'],
             labels,
-            mode=self.target_mode,
+            learning_rate=self.virtual_learning_rate,
+            repeats=self.loo_repeats,
         )
+        targets = improvement_targets_from_utilities(
+            utilities, mode=self.target_mode
+        )
+        contribution_seconds = time.perf_counter() - contribution_started
+        classifier_scores = self.pending_snapshot['classifier_scores']
         details = {
             'round': self.completed_rounds + 1 if round_index is None else int(round_index),
             'selected_indices': queried_indices.tolist(),
+            'prior': self.prior,
+            'utility_mode': self.utility_mode,
             'target_mode': self.target_mode,
             'utility_mean': None,
+            'utility_std': None,
+            'positive_utility_fraction': None,
             'positive_fraction': None,
+            'pre_update_auroc': None,
+            'classifier_score_mean': float(classifier_scores.mean()),
+            'classifier_score_std': float(classifier_scores.std(unbiased=False)),
+            'contribution_seconds': contribution_seconds,
             'classifier_loss': None,
             'training_skipped': True,
         }
         if utilities is not None:
             details['utility_mean'] = float(utilities.mean())
+            details['utility_std'] = float(utilities.std(unbiased=False))
+            details['positive_utility_fraction'] = float((utilities > 0).float().mean())
+            details['positive_fraction'] = float(targets.mean())
+            if torch.unique(targets).numel() == 2:
+                pre_update_scores = self.improvement_classifier.predict(
+                    self.pending_snapshot['features'].to(self.device)
+                ).detach().cpu().numpy()
+                details['pre_update_auroc'] = float(roc_auc_score(
+                    targets.detach().cpu().numpy(), pre_update_scores
+                ))
             if not torch.equal(utilities, utilities[0].expand_as(utilities)):
                 self.replay.add(
                     self.pending_snapshot['features'], targets, utilities,
                     details['round'],
                 )
-                details['positive_fraction'] = float(targets.mean())
                 details['classifier_loss'] = self.update_improvement_classifier()
                 details['training_skipped'] = False
         self.pending_snapshot = None
