@@ -42,7 +42,8 @@ def main():
                         default='classification',
                         help='acquisition learner objective')
     parser.add_argument('--ocil-prior',
-                        choices=['badge', 'entropy', 'entropy-topk'], default=None,
+                        choices=['badge', 'entropy', 'entropy-topk', 'uniform'],
+                        default=None,
                         help='acquisition prior (default: entropy)')
     parser.add_argument('--ocil-top-k', type=int, default=100,
                         help='candidate count for the entropy-topk prior')

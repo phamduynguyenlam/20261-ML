@@ -191,6 +191,45 @@ class ConditionalImprovementTests(unittest.TestCase):
         np.testing.assert_allclose(choices[-1][1], expected_warmup)
         self.assertEqual(len(set(selected)), 2)
 
+    def test_uniform_prior_uses_all_candidates_and_classifier_guidance(self):
+        strategy = ConditionalImprovementStrategy.__new__(ConditionalImprovementStrategy)
+        strategy.prior = 'uniform'
+        strategy.floor = 0.25
+        strategy.exploration = 0.2
+        strategy.guidance_power = 2.0
+        probabilities = np.full((4, 2), 0.5)
+        scores = np.array([0.2, 0.4, 0.7, 0.9])
+        choices = []
+
+        def choose(available, p=None):
+            choices.append((available.copy(), p.copy()))
+            return int(available[0])
+
+        with patch('numpy.random.choice', side_effect=choose):
+            selected, details = strategy._select_with_prior(
+                probabilities, np.zeros((4, 2)), np.ones(4), scores, 3,
+                guided=True,
+            )
+
+        guidance = strategy.floor + (1 - strategy.floor) * scores
+        expected = guidance ** strategy.guidance_power
+        expected /= expected.sum()
+        expected = (1 - strategy.exploration) * expected + strategy.exploration / 4
+        np.testing.assert_array_equal(choices[0][0], [0, 1, 2, 3])
+        np.testing.assert_allclose(choices[0][1], expected)
+        np.testing.assert_array_equal(choices[1][0], [1, 2, 3])
+        self.assertEqual(len(np.unique(selected)), 3)
+        self.assertEqual(details['candidate_pool_size'], 4)
+        self.assertIsNone(details['selection_roles'])
+
+        choices.clear()
+        with patch('numpy.random.choice', side_effect=choose):
+            strategy._select_with_prior(
+                probabilities, np.zeros((4, 2)), np.ones(4), scores, 2,
+                guided=False,
+            )
+        np.testing.assert_allclose(choices[0][1], np.full(4, 0.25))
+
     def test_entropy_topk_warmup_samples_from_the_full_unlabeled_pool(self):
         strategy = ConditionalImprovementStrategy.__new__(ConditionalImprovementStrategy)
         strategy.prior = 'entropy-topk'
@@ -276,7 +315,7 @@ class ConditionalImprovementTests(unittest.TestCase):
         strategy.objective = 'regression'
         outputs = torch.tensor([-2.0, -0.5, 3.0])
 
-        for prior in ('entropy', 'badge'):
+        for prior in ('entropy', 'badge', 'uniform'):
             strategy.prior = prior
             scores, guidance = strategy._scores_from_outputs(outputs)
             torch.testing.assert_close(scores, outputs.sigmoid())

@@ -232,6 +232,19 @@ class ConditionalImprovementStrategy(Strategy):
                 'selection_roles': None,
             }
 
+        if self.prior == 'uniform':
+            selected = []
+            available_mask = np.ones(len(probabilities), dtype=bool)
+            for _ in range(n):
+                available = np.flatnonzero(available_mask)
+                chosen = draw(available, np.ones(len(available), dtype=np.float64))
+                selected.append(chosen)
+                available_mask[chosen] = False
+            return np.asarray(selected, dtype=np.int64), {
+                'candidate_pool_size': len(probabilities),
+                'selection_roles': None,
+            }
+
         residual = probabilities.copy()
         predicted = residual.argmax(axis=1)
         residual[np.arange(len(residual)), predicted] -= 1.0

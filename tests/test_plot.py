@@ -20,6 +20,68 @@ class DecalPlotTests(unittest.TestCase):
             'DECAL w/o Classifier',
         )
 
+    def test_explicit_decal_comparison_ignores_decal_runs_in_baseline_roots(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            decal_root = root / 'selected_decal'
+            baseline_root = root / 'baselines'
+
+            def write_run(parent, name, algorithm, seed, scores):
+                result_dir = parent / name
+                result_dir.mkdir(parents=True)
+                config = {
+                    'alg': algorithm, 'data': 'MNIST', 'seed': seed,
+                    'model': 'mlp', 'nStart': 2, 'nQuery': 1, 'nEnd': 3,
+                    'trunc': -1, 'nEmb': 8, 'lr': 0.001, 'aug': 0,
+                    'max_epochs': 1, 'dropout': 0.5, 'val_per_round': 0,
+                    'rounds': 0, 'n_drop': 20, 'workers': 0,
+                    'rng_protocol': 'isolated-acquisition-v1',
+                }
+                (result_dir / 'config.json').write_text(
+                    json.dumps(config), encoding='utf-8'
+                )
+                (result_dir / 'metrics.csv').write_text(
+                    'round,labels_total,accuracy\n'
+                    f'0,2,{scores[0]}\n1,3,{scores[1]}\n',
+                    encoding='utf-8',
+                )
+
+            for seed in range(3):
+                write_run(
+                    decal_root, f'decal_seed{seed}', 'decal', seed,
+                    [0.7 + seed * 0.01, 0.8 + seed * 0.01],
+                )
+                write_run(
+                    baseline_root, f'rand_seed{seed}', 'rand', seed,
+                    [0.5 + seed * 0.01, 0.6 + seed * 0.01],
+                )
+                write_run(
+                    baseline_root, f'entropy_seed{seed}', 'entropy', seed,
+                    [0.6 + seed * 0.01, 0.7 + seed * 0.01],
+                )
+                write_run(
+                    baseline_root, f'decal_duplicate_seed{seed}', 'decal', seed,
+                    [0.1, 0.1],
+                )
+
+            labels = []
+            original_plot = Axes.plot
+
+            def capture_plot(axes, x_values, y_values, *args, **kwargs):
+                labels.append(kwargs.get('label'))
+                return original_plot(axes, x_values, y_values, *args, **kwargs)
+
+            output = root / 'comparison.pdf'
+            with patch.object(Axes, 'plot', capture_plot):
+                plot.main([
+                    '--decal', str(decal_root),
+                    '--baselines', str(baseline_root),
+                    '--output', str(output), '--no-show',
+                ])
+
+            self.assertEqual(labels, ['DECAL', 'Entropy', 'Random'])
+            self.assertTrue(output.is_file())
+
     def test_plots_algorithm_means_std_round_limit_and_pdf(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

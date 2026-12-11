@@ -40,9 +40,10 @@ ALGORITHM_ORDER = (
     'decal', 'decal-no-classifier', 'bald', 'coreset', 'entropy', 'rand',
 )
 EXCLUDED_ALGORITHMS = {'badge'}
+DECAL_ALGORITHMS = {'decal', 'decal-no-classifier'}
 
 
-def load_runs(result_roots):
+def load_runs(result_roots, excluded_algorithms=()):
     config_paths = []
     for root in result_roots:
         if root.is_file() and root.name == 'config.json':
@@ -70,6 +71,8 @@ def load_runs(result_roots):
         algorithm = config.get('alg')
         if algorithm == 'ocil':
             algorithm = 'decal'
+        if algorithm in excluded_algorithms:
+            continue
         objective = config.get('ocil_objective', 'classification')
         if objective not in ('classification', 'regression'):
             raise ValueError(f'{result_dir} has unsupported DECAL objective {objective!r}')
@@ -115,12 +118,48 @@ def load_runs(result_roots):
             'accuracy_percent': accuracy.to_numpy() * 100,
         }))
 
+    if not frames:
+        raise ValueError('No matching result runs found in the results directories')
     frame = pd.concat(frames, ignore_index=True)
     seed_sets = frame.groupby(['algorithm', 'objective'])['seed'].agg(
         lambda values: set(values)
     )
     if any(seeds != seed_sets.iloc[0] for seeds in seed_sets.iloc[1:]):
         raise ValueError('Algorithms do not have the same set of seeds')
+    return frame, settings
+
+
+def load_decal_comparison(decal_root, baseline_roots):
+    decal_frame, settings = load_runs(
+        [decal_root],
+        excluded_algorithms=set(ALGORITHM_LABELS) - DECAL_ALGORITHMS,
+    )
+    if not set(decal_frame['algorithm']).issubset(DECAL_ALGORITHMS):
+        raise ValueError('The DECAL results directory must contain DECAL runs')
+    baseline_frame, baseline_settings = load_runs(
+        baseline_roots, excluded_algorithms=DECAL_ALGORITHMS
+    )
+    if settings != baseline_settings:
+        raise ValueError('DECAL and baseline runs have different configurations')
+
+    def schedule(frame):
+        return (
+            frame[['round', 'labels_total']]
+            .drop_duplicates()
+            .sort_values(['round', 'labels_total'])
+            .to_records(index=False)
+            .tolist()
+        )
+
+    if schedule(decal_frame) != schedule(baseline_frame):
+        raise ValueError('DECAL and baseline runs have different budgets')
+
+    frame = pd.concat([decal_frame, baseline_frame], ignore_index=True)
+    seed_sets = frame.groupby(['algorithm', 'objective'])['seed'].agg(
+        lambda values: set(values)
+    )
+    if any(seeds != seed_sets.iloc[0] for seeds in seed_sets.iloc[1:]):
+        raise ValueError('DECAL and baselines do not have the same set of seeds')
     return frame, settings
 
 
@@ -139,6 +178,14 @@ def main(argv=None):
         help='result directories or run directories (default: comparable MNIST runs)',
     )
     parser.add_argument(
+        '--decal', type=Path,
+        help='DECAL result root to compare with non-DECAL baselines',
+    )
+    parser.add_argument(
+        '--baselines', nargs='+', type=Path,
+        help='one or more baseline result roots (DECAL runs are ignored)',
+    )
+    parser.add_argument(
         '--output', type=Path,
         default=Path('results/mnist_decal_accuracy_by_round.pdf'),
         help='PDF output path',
@@ -154,9 +201,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.round is not None and args.round < 0:
         parser.error('--round must be nonnegative')
-    result_dirs = args.results or DEFAULT_RESULTS
+    explicit_comparison = args.decal is not None or args.baselines is not None
+    if explicit_comparison and (args.decal is None or args.baselines is None):
+        parser.error('--decal and --baselines must be provided together')
+    if explicit_comparison and args.results:
+        parser.error('Use either positional result roots or --decal/--baselines')
     try:
-        frame, settings = load_runs(result_dirs)
+        if explicit_comparison:
+            frame, settings = load_decal_comparison(args.decal, args.baselines)
+        else:
+            frame, settings = load_runs(args.results or DEFAULT_RESULTS)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         parser.error(str(error))
     if args.round is not None:
@@ -164,6 +218,8 @@ def main(argv=None):
         if frame.empty:
             parser.error(f'No results found at or before round {args.round}')
     frame = frame.loc[~frame['algorithm'].isin(EXCLUDED_ALGORITHMS)]
+    if explicit_comparison and not (set(frame['algorithm']) - DECAL_ALGORITHMS):
+        parser.error('No plottable non-DECAL baselines were found')
     if frame.empty:
         parser.error('No plottable algorithms remain after excluding BADGE')
 

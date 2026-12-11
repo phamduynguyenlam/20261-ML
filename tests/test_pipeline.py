@@ -363,7 +363,7 @@ class PipelineTests(unittest.TestCase):
             '--ocil-exploration', '0.25',
         ]
         full_entropy = None
-        for prior in ('entropy', 'badge', 'entropy-topk'):
+        for prior in ('entropy', 'badge', 'entropy-topk', 'uniform'):
             extra = [*common, '--ocil-prior', prior]
             if prior == 'entropy-topk':
                 extra += ['--ocil-top-k', '8']
@@ -408,6 +408,21 @@ class PipelineTests(unittest.TestCase):
                  '--ocil-prior', 'entropy',
                  '--resume', str(directory / 'checkpoint.pt')],
             )
+
+    def test_decal_uniform_classifier_scores_the_full_unlabeled_pool(self):
+        result, _ = self.execute(
+            'decal-uniform-classifier', 'decal',
+            ['--nEnd', '14', '--rounds', '2', '--ocil-prior', 'uniform',
+             '--ocil-warmup-rounds', '0', '--ocil-epochs', '1',
+             '--ocil-minibatch', '4', '--ocil-use-labeled-distance', '0'],
+        )
+        self.assertEqual(result['config']['ocil_objective'], 'classification')
+        self.assertEqual(result['config']['ocil_prior'], 'uniform')
+        guided_details = result['acquisition_history'][1]
+        self.assertEqual(guided_details['candidate_pool_size'], 14)
+        self.assertIsNone(guided_details['exploitation_count'])
+        self.assertIsNotNone(guided_details['classifier_score_mean'])
+        self.assertIsNotNone(guided_details['classifier_loss'])
 
     def test_decal_rejects_legacy_alignment_checkpoint(self):
         _, directory = self.execute(
@@ -587,6 +602,18 @@ class PipelineTests(unittest.TestCase):
         self.assertNotIn('--ocil-utility', command)
         self.assertNotIn('--ocil-loo-repeats', command)
         self.assertEqual(command[command.index('--trunc') + 1], '10000')
+
+    def test_runner_forwards_uniform_prior(self):
+        from scripts import run_experiments
+
+        with patch('sys.argv', [
+            'run_experiments.py', '--algorithms', 'decal', '--seeds', '0',
+            '--ocil-prior', 'uniform',
+        ]), patch.object(run_experiments.subprocess, 'run') as subprocess_run:
+            run_experiments.main()
+        command = subprocess_run.call_args.args[0]
+        self.assertEqual(command[command.index('--ocil-prior') + 1], 'uniform')
+        self.assertEqual(command[command.index('--ocil-objective') + 1], 'classification')
 
     def test_runner_forwards_decal_no_classifier(self):
         from scripts import run_experiments

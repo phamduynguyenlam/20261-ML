@@ -34,6 +34,15 @@ Chạy DECAL với MLP, 100 nhãn ban đầu, 20 nhãn mỗi vòng, ngân sách 
 python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-prior entropy --ocil-target sign --ocil-virtual-lr 0.01 --device auto --output results/decal_mnist_full_batch_loo
 ```
 
+### DECAL prior Uniform
+
+Trong 3 warm-up rounds, lấy mẫu uniform không hoàn lại trên toàn bộ unlabeled pool. Sau warm-up, classifier/regressor chấm điểm toàn bộ pool; điểm được sigmoid rồi dùng làm guidance trên prior uniform, cùng `--ocil-floor`, `--ocil-guidance-power` và `--ocil-exploration`. Không có lọc entropy Top-K. Prior này cần acquisition learner nên không áp dụng cho `decal-no-classifier`.
+
+```
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-objective classification --ocil-warmup-rounds 3 --ocil-prior uniform --ocil-hidden 32 --ocil-lr 0.001 --ocil-epochs 10 --ocil-replay-size 2048 --ocil-minibatch 64 --ocil-target sign --ocil-virtual-lr 0.01 --ocil-floor 0.2 --ocil-exploration 0.1 --ocil-guidance-power 1 --ocil-use-labeled-distance 1 --device auto --output results/mnist_decal_uniform_classification
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-objective regression --ocil-warmup-rounds 3 --ocil-prior uniform --ocil-hidden 32 --ocil-lr 0.001 --ocil-epochs 10 --ocil-replay-size 2048 --ocil-minibatch 64 --ocil-target sign --ocil-virtual-lr 0.01 --ocil-floor 0.2 --ocil-exploration 0.1 --ocil-guidance-power 1 --ocil-use-labeled-distance 1 --device auto --output results/mnist_decal_uniform_regression
+```
+
 ### DECAL với entropy top-k
 
 Trong 3 warm-up rounds, DECAL lấy mẫu stochastic theo entropy trên toàn bộ unlabeled pool. Sau warm-up, `--ocil-prior entropy-topk` lấy Top-K theo entropy, chọn `floor((1 - exploration) * batch_size)` điểm có classifier score cao nhất trong Top-K, rồi lấy phần còn lại theo entropy trên toàn bộ pool chưa chọn. Với batch 20 và exploration 0.1, mỗi vòng chọn 18 điểm theo classifier và 2 điểm entropy. Nhánh này không áp dụng probability floor hoặc guidance power.
@@ -58,7 +67,7 @@ python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --
 
 ### So sánh classification và regression
 
-`classification` là mặc định và giữ nguyên BCE/sigmoid cùng target `sign` hoặc `median`. Với `regression`, mỗi queried batch được chuẩn hóa bằng `(utility - mean) / (std + 1e-8)` rồi học bằng Huber loss (`delta=1`). Regression lưu cả utility thô và target chuẩn hóa trong replay; batch có utility standard deviation nhỏ hơn `1e-8` không được đưa vào replay và không cập nhật mạng. Với entropy và BADGE, sigmoid của output regression được dùng làm guidance; với entropy-topk, candidate được xếp hạng trực tiếp bằng output regression.
+`classification` là mặc định và giữ nguyên BCE/sigmoid cùng target `sign` hoặc `median`. Với `regression`, mỗi queried batch được chuẩn hóa bằng `(utility - mean) / (std + 1e-8)` rồi học bằng Huber loss (`delta=1`). Regression lưu cả utility thô và target chuẩn hóa trong replay; batch có utility standard deviation nhỏ hơn `1e-8` không được đưa vào replay và không cập nhật mạng. Với entropy, BADGE và uniform, sigmoid của output regression được dùng làm guidance; với entropy-topk, candidate được xếp hạng trực tiếp bằng output regression.
 
 Các lệnh sau chạy đủ ba seed, cùng cấu hình MNIST (100 nhãn ban đầu, batch 20, budget 500, pool 10.000, tối đa 50 epoch). Mỗi objective/prior có output directory riêng:
 
@@ -129,3 +138,11 @@ Kết quả mỗi lần chạy được lưu trong thư mục `results/`, bao g�
 - `acquisition_history.json`: thống kê candidate pool, số mẫu exploitation/exploration, entropy, classifier scores và utility. Với regression, file có các metric pre-update Spearman/Pearson/AUROC, MAE/MSE trên target chuẩn hóa, thống kê utility/output/guidance và training loss; correlation hoặc AUROC không xác định được ghi là `null`. Các trường classifier/utility để trống trong ablation w/o Classifier.
 - `config.json`: cấu hình thực nghiệm, bao gồm objective để tách nhóm classification và regression khi vẽ biểu đồ.
 - `checkpoint.pt`: trạng thái mô hình, replay buffer và optimizer để tiếp tục thực nghiệm; resume từ checkpoint có objective khác sẽ bị từ chối.
+
+### Vẽ DECAL cùng các baseline
+
+Truyền output root của đúng một nhóm DECAL và một hoặc nhiều root baseline. Các run DECAL/OCIL nằm bên trong baseline roots sẽ tự động bị bỏ qua.
+
+```
+python plot.py --decal results/mnist_decal_entropy_stochastic --baselines results/overnight --output results/mnist_decal_entropy_stochastic_vs_baselines.pdf --no-show
+```
