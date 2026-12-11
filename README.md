@@ -10,7 +10,7 @@
 | Nguyễn Quý Trung | 202416756 |
 
 ## Giới thiệu thuật toán
-DECAL là thuật toán học chủ động theo lô (batch active learning), kết hợp predictive entropy với một mạng phân loại phụ được học online để lựa chọn các mẫu có khả năng cải thiện mô hình. Sau mỗi vòng truy vấn nhãn, thuật toán chia batch thành hai tập và sử dụng virtual leave-one-out trên tầng tuyến tính cuối để đo đóng góp của từng mẫu thông qua chênh lệch cross-entropy giữa cập nhật đầy đủ $W'*A$ và cập nhật loại bỏ mẫu $W'*{A\setminus{i}}$. Các mẫu có đóng góp dương được gán nhãn 1, các mẫu còn lại được gán nhãn 0 để huấn luyện mạng phân loại phụ bằng binary cross-entropy. Xác suất cải thiện dự đoán bởi mạng này được dùng để điều chỉnh phân phối lấy mẫu dựa trên entropy ở vòng tiếp theo mà không cần thêm nhãn validation hay huấn luyện lại mô hình chính để tính đóng góp.
+DECAL là thuật toán học chủ động theo lô (batch active learning), kết hợp predictive entropy với một mạng phân loại phụ được học online để lựa chọn các mẫu có khả năng cải thiện mô hình. Với batch mới $A$ và tập train đã gán nhãn trước round đó $R$, utility của từng mẫu $i \in A$ là $u_i = CE_R(W'_{A\setminus\{i\}}) - CE_R(W'_A)$. Mỗi $W'$ là một bước SGD ảo trên tầng tuyến tính cuối, lần lượt dùng toàn bộ batch hoặc toàn bộ batch bỏ mẫu $i$; đánh giá trên toàn bộ $R$, không chia batch mới thành hai nửa ngẫu nhiên. Các utility dương được gán nhãn 1, các utility còn lại gán nhãn 0 để huấn luyện mạng phụ bằng binary cross-entropy. Xác suất cải thiện dự đoán bởi mạng này điều chỉnh phân phối entropy ở round tiếp theo mà không huấn luyện lại task classifier để tính utility.
 
 ## 1. Cài đặt
 Yêu cầu Python 3.10 trở lên, PyTorch và torchvision tương thích.
@@ -31,14 +31,14 @@ Tên thuật toán trong mã nguồn và CLI là `decal`; các tham số cấu h
 Chạy DECAL với MLP, 100 nhãn ban đầu, 20 nhãn mỗi vòng, ngân sách 500 nhãn và pool 10.000 mẫu:
 
 ```
-python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-prior entropy --ocil-target sign --ocil-virtual-lr 0.01 --ocil-loo-repeats 3 --device auto --output results/decal_mnist
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-prior entropy --ocil-target sign --ocil-virtual-lr 0.01 --device auto --output results/decal_mnist_full_batch_loo
 ```
 
 ### CIFAR-10
 Chạy DECAL với ResNet, 500 nhãn ban đầu, 500 nhãn mỗi vòng và ngân sách 5.000 nhãn:
 
 ```
-python scripts/run_experiments.py --data CIFAR10 --model resnet --algorithms decal --seeds 0 1 2 --nStart 500 --nQuery 500 --nEnd 5000 --trunc -1 --aug 1 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-prior entropy --ocil-target sign --ocil-virtual-lr 0.01 --ocil-loo-repeats 3 --device auto --output results/decal_cifar10
+python scripts/run_experiments.py --data CIFAR10 --model resnet --algorithms decal --seeds 0 1 2 --nStart 500 --nQuery 500 --nEnd 5000 --trunc -1 --aug 1 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-prior entropy --ocil-target sign --ocil-virtual-lr 0.01 --device auto --output results/decal_cifar10_full_batch_loo
 ```
 
 ### Chạy các phương pháp đối chứng
@@ -47,10 +47,22 @@ python scripts/run_experiments.py --data CIFAR10 --model resnet --algorithms dec
 python scripts/run_experiments.py --data MNIST --model mlp --algorithms rand entropy bald badge coreset --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --device auto --output results/baselines_mnist
 ```
 
+### Ablation DECAL w/o Classifier
+
+Chạy DECAL cùng ablation trên cùng seed và cấu hình. `--ocil-guidance-power 0` khiến DECAL chuẩn dùng trọng số guidance bằng 1; ablation bỏ hẳn acquisition classifier và dùng entropy cùng exploration sau warm-up.
+
+```
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal decal-no-classifier --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-prior entropy --ocil-guidance-power 0 --ocil-warmup-rounds 3 --ocil-exploration 0.1 --device auto --output results/decal_classifier_ablation_mnist
+```
+
+```
+python scripts/run_experiments.py --data CIFAR10 --model resnet --algorithms decal decal-no-classifier --seeds 0 1 2 --nStart 500 --nQuery 500 --nEnd 5000 --trunc -1 --aug 1 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-prior entropy --ocil-guidance-power 0 --ocil-warmup-rounds 3 --ocil-exploration 0.1 --device auto --output results/decal_classifier_ablation_cifar10
+```
+
 ## 3. Kết quả
 Kết quả mỗi lần chạy được lưu trong thư mục `results/`, bao gồm:
 
 - `metrics.csv`: độ chính xác, ngân sách nhãn và thời gian tính toán theo từng vòng.
-- `acquisition_history.json`: thống kê đóng góp và quá trình học của mạng phân loại phụ đối với DECAL.
+- `acquisition_history.json`: thống kê đóng góp và quá trình học của mạng phân loại phụ đối với DECAL chuẩn (ablation không tạo file này).
 - `config.json`: cấu hình thực nghiệm.
 - `checkpoint.pt`: trạng thái mô hình để tiếp tục thực nghiệm.

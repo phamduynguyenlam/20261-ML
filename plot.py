@@ -25,6 +25,7 @@ ALGORITHM_LABELS = {
     'badge': 'BADGE',
     'coreset': 'CoreSet',
     'decal': 'DECAL',
+    'decal-no-classifier': 'DECAL w/o Classifier',
 }
 ALGORITHM_COLORS = {
     'rand': '#7f7f7f',
@@ -33,8 +34,11 @@ ALGORITHM_COLORS = {
     'badge': '#9467bd',
     'coreset': '#d62728',
     'decal': '#1f77b4',
+    'decal-no-classifier': '#17becf',
 }
-ALGORITHM_ORDER = ('decal', 'bald', 'coreset', 'entropy', 'rand')
+ALGORITHM_ORDER = (
+    'decal', 'decal-no-classifier', 'bald', 'coreset', 'entropy', 'rand',
+)
 EXCLUDED_ALGORITHMS = {'badge'}
 
 

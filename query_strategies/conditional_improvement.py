@@ -10,7 +10,7 @@ from sklearn.metrics import roc_auc_score
 from improvement_classifier import (
     ImprovementClassifier,
     ImprovementReplayBuffer,
-    compute_virtual_loo_utilities,
+    compute_full_batch_loo_utilities,
     improvement_targets_from_utilities,
 )
 from .badge_sampling import distance
@@ -18,12 +18,12 @@ from .strategy import Strategy
 
 
 class ConditionalImprovementStrategy(Strategy):
-    VERSION = 'ocil-v1'
+    VERSION = 'decal-full-batch-loo-v1'
 
     def __init__(self, X, Y, idxs_lb, net, handler, args):
         super().__init__(X, Y, idxs_lb, net, handler, args)
         self.prior = args.get('ocil_prior', 'entropy')
-        self.utility_mode = 'loo'
+        self.utility_mode = 'full-batch-loo'
         self.target_mode = args.get('ocil_target', 'sign')
         self.warmup_rounds = args['ocil_warmup_rounds']
         self.use_labeled_distance = bool(args['ocil_use_labeled_distance'])
@@ -31,7 +31,6 @@ class ConditionalImprovementStrategy(Strategy):
         self.exploration = args['ocil_exploration']
         self.guidance_power = args.get('ocil_guidance_power', 1.0)
         self.virtual_learning_rate = args.get('ocil_virtual_lr', 0.01)
-        self.loo_repeats = args.get('ocil_loo_repeats', 3)
         self.epochs = args['ocil_epochs']
         self.minibatch = args['ocil_minibatch']
         self.learning_rate = args['ocil_lr']
@@ -129,7 +128,12 @@ class ConditionalImprovementStrategy(Strategy):
         features = torch.cat((point_features, state), dim=1)
         if features.shape[1] != self.input_dim or not torch.isfinite(features).all():
             raise FloatingPointError('Invalid DECAL feature snapshot')
-        return indices, features, candidate_embeddings, candidate_probabilities
+        reference_indices = torch.as_tensor(labeled_indices, dtype=torch.long)
+        return (
+            indices, features, candidate_embeddings, candidate_probabilities,
+            embeddings[reference_indices], probabilities[reference_indices],
+            labeled_targets,
+        )
 
     def _select_with_prior(self, probabilities, embeddings, entropy, scores, n, guided):
         def draw(available, prior_weights):
@@ -203,9 +207,10 @@ class ConditionalImprovementStrategy(Strategy):
             raise ValueError('Invalid query size')
         if n == 0:
             return np.array([], dtype=int)
-        indices, features, embeddings, probabilities = self.build_features(
-            self.args['nEnd']
-        )
+        (indices, features, embeddings, probabilities, reference_embeddings,
+         reference_probabilities, reference_labels) = self.build_features(
+             self.args['nEnd']
+         )
         guided = (self.completed_rounds >= self.warmup_rounds
                   and self.update_count > 0)
         predicted_scores = self.improvement_classifier.predict(
@@ -230,6 +235,9 @@ class ConditionalImprovementStrategy(Strategy):
             'classifier_scores': torch.as_tensor(
                 predicted_scores[selected_offsets], dtype=torch.float32
             ),
+            'reference_embeddings': reference_embeddings.detach().clone(),
+            'reference_probabilities': reference_probabilities.detach().clone(),
+            'reference_labels': reference_labels.detach().clone(),
         }
         return selected_indices
 
@@ -267,12 +275,14 @@ class ConditionalImprovementStrategy(Strategy):
         if len(labels) != len(queried_indices):
             raise ValueError('Observed labels do not match the queried batch size')
         contribution_started = time.perf_counter()
-        utilities = compute_virtual_loo_utilities(
+        utilities = compute_full_batch_loo_utilities(
             self.pending_snapshot['embeddings'],
             self.pending_snapshot['probabilities'],
             labels,
+            self.pending_snapshot['reference_embeddings'],
+            self.pending_snapshot['reference_probabilities'],
+            self.pending_snapshot['reference_labels'],
             learning_rate=self.virtual_learning_rate,
-            repeats=self.loo_repeats,
         )
         targets = improvement_targets_from_utilities(
             utilities, mode=self.target_mode
@@ -285,6 +295,7 @@ class ConditionalImprovementStrategy(Strategy):
             'prior': self.prior,
             'utility_mode': self.utility_mode,
             'target_mode': self.target_mode,
+            'reference_size': len(self.pending_snapshot['reference_labels']),
             'utility_mean': None,
             'utility_std': None,
             'positive_utility_fraction': None,

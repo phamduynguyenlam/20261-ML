@@ -13,7 +13,7 @@ def main():
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--algorithms', nargs='+',
                         choices=['rand', 'entropy', 'coreset', 'badge', 'bald',
-                                 'acquisition', 'decal'],
+                                 'acquisition', 'decal', 'decal-no-classifier'],
                         default=['rand', 'entropy', 'coreset', 'badge', 'bald', 'acquisition'])
     parser.add_argument('--model', choices=['mlp', 'lin', 'resnet', 'vgg'], default=None)
     parser.add_argument('--lr', type=float, default=0.001)
@@ -44,8 +44,6 @@ def main():
                         help='power applied to classifier guidance (default: 1.0)')
     parser.add_argument('--ocil-virtual-lr', type=float, default=None,
                         help='virtual last-layer SGD learning rate (default: 0.01)')
-    parser.add_argument('--ocil-loo-repeats', type=int, default=None,
-                        help='random LOO partitions to average (default: 3)')
     parser.add_argument('--ocil-target', choices=['median', 'sign'], default=None,
                         help='binary target rule (default: sign)')
     parser.add_argument('--ocil-floor', type=float, default=0.2)
@@ -73,6 +71,8 @@ def main():
         parser.error('--val-per-round must be nonnegative and less than --nQuery')
     if 'decal' in args.algorithms and args.val_per_round != 0:
         parser.error('DECAL requires --val-per-round 0')
+    if 'decal-no-classifier' in args.algorithms and args.val_per_round != 0:
+        parser.error('DECAL w/o Classifier requires --val-per-round 0')
     if 'acquisition' in args.algorithms:
         if args.val_per_round < 1:
             parser.error('acquisition requires --val-per-round > 0')
@@ -91,9 +91,15 @@ def main():
               or args.ocil_guidance_power < 0))
             or (args.ocil_virtual_lr is not None
                 and (not math.isfinite(args.ocil_virtual_lr)
-                     or args.ocil_virtual_lr <= 0))
-            or (args.ocil_loo_repeats is not None and args.ocil_loo_repeats < 1)):
+                     or args.ocil_virtual_lr <= 0))):
         parser.error('Invalid DECAL guidance/virtual-utility hyperparameters')
+    if 'decal-no-classifier' in args.algorithms:
+        if args.ocil_prior not in (None, 'entropy'):
+            parser.error('DECAL w/o Classifier requires --ocil-prior entropy')
+        if args.ocil_guidance_power not in (None, 0, 0.0):
+            parser.error('DECAL w/o Classifier requires --ocil-guidance-power 0')
+        if 'decal' in args.algorithms and args.ocil_guidance_power is None:
+            args.ocil_guidance_power = 0.0
     if args.aug is None:
         args.aug = int(args.data == 'CIFAR10')
     root = Path(__file__).resolve().parents[1]
@@ -127,7 +133,6 @@ def main():
                     ('--ocil-prior', args.ocil_prior),
                     ('--ocil-guidance-power', args.ocil_guidance_power),
                     ('--ocil-virtual-lr', args.ocil_virtual_lr),
-                    ('--ocil-loo-repeats', args.ocil_loo_repeats),
                     ('--ocil-target', args.ocil_target)):
                 if value is not None:
                     command.extend([flag, str(value)])

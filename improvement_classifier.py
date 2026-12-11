@@ -43,92 +43,109 @@ class ImprovementClassifier(nn.Module):
         return self(features).sigmoid()
 
 
-def _virtual_partition_contributions(
-        augmented_embeddings, probabilities, labels, gradients,
-        train_indices, eval_indices, learning_rate):
-    """Return each train point's virtual one-step contribution on eval points."""
-    train_gradients = gradients[train_indices]
-    eval_embeddings = augmented_embeddings[eval_indices]
-    eval_labels = labels[eval_indices]
-    scale = learning_rate / len(train_indices)
-    base_logits = probabilities[eval_indices].clamp_min(
-        torch.finfo(probabilities.dtype).tiny
-    ).log()
-    updated_logits = base_logits - scale * (
-        eval_embeddings @ train_gradients.sum(dim=0).T
-    )
-    updated_loss = F.cross_entropy(updated_logits, eval_labels)
-    individual_logit_updates = scale * torch.einsum(
-        'icd,rd->irc', train_gradients, eval_embeddings
-    )
-    leave_one_out_logits = updated_logits.unsqueeze(0) + individual_logit_updates
-    leave_one_out_losses = F.cross_entropy(
-        leave_one_out_logits.reshape(-1, probabilities.shape[1]),
-        eval_labels.repeat(len(train_indices)),
-        reduction='none',
-    ).reshape(len(train_indices), len(eval_indices)).mean(dim=1)
-    return leave_one_out_losses - updated_loss
-
-
 @torch.no_grad()
-def compute_virtual_loo_utilities(
-        embeddings, probabilities, labels, learning_rate=0.01, repeats=3):
-    """Estimate queried-point utility by repeated virtual last-layer SGD splits."""
-    if embeddings.ndim != 2 or probabilities.ndim != 2 or labels.ndim != 1:
-        raise ValueError('Expected embeddings/probabilities matrices and a labels vector')
-    batch_size, classes = probabilities.shape
-    if batch_size != len(embeddings) or batch_size != len(labels):
+def compute_full_batch_loo_utilities(
+        batch_embeddings, batch_probabilities, batch_labels,
+        reference_embeddings, reference_probabilities, reference_labels,
+        learning_rate=0.01):
+    """Measure each batch point against the previously labeled reference set."""
+    if (batch_embeddings.ndim != 2 or batch_probabilities.ndim != 2
+            or batch_labels.ndim != 1 or reference_embeddings.ndim != 2
+            or reference_probabilities.ndim != 2 or reference_labels.ndim != 1):
+        raise ValueError('Expected embedding/probability matrices and label vectors')
+    batch_size, classes = batch_probabilities.shape
+    reference_size = len(reference_labels)
+    if batch_size != len(batch_embeddings) or batch_size != len(batch_labels):
         raise ValueError('Batch dimensions of embeddings, probabilities, and labels differ')
+    if (reference_size != len(reference_embeddings)
+            or reference_size != len(reference_probabilities)):
+        raise ValueError('Reference dimensions of embeddings, probabilities, and labels differ')
+    if batch_size < 1 or reference_size < 1:
+        raise ValueError('Batch and previously labeled reference set must be non-empty')
     if classes < 2:
         raise ValueError('At least two classes are required')
-    if not embeddings.is_floating_point() or not probabilities.is_floating_point():
+    if reference_probabilities.shape[1] != classes:
+        raise ValueError('Batch and reference probability class counts differ')
+    if batch_embeddings.shape[1] != reference_embeddings.shape[1]:
+        raise ValueError('Batch and reference embedding dimensions differ')
+    if (not batch_embeddings.is_floating_point()
+            or not batch_probabilities.is_floating_point()
+            or not reference_embeddings.is_floating_point()
+            or not reference_probabilities.is_floating_point()):
         raise ValueError('Embeddings and probabilities must be floating point')
-    if repeats < 1:
-        raise ValueError('LOO repeats must be positive')
     if not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError('Virtual learning rate must be finite and positive')
-    if labels.numel() and ((labels < 0).any() or (labels >= classes).any()):
+    if ((batch_labels < 0).any() or (batch_labels >= classes).any()
+            or (reference_labels < 0).any()
+            or (reference_labels >= classes).any()):
         raise ValueError('Label outside probability class range')
-    if (not torch.isfinite(embeddings).all()
-            or not torch.isfinite(probabilities).all()):
-        raise FloatingPointError('Non-finite inputs for virtual LOO utilities')
-    if (probabilities < 0).any():
+    if (not torch.isfinite(batch_embeddings).all()
+            or not torch.isfinite(batch_probabilities).all()
+            or not torch.isfinite(reference_embeddings).all()
+            or not torch.isfinite(reference_probabilities).all()):
+        raise FloatingPointError('Non-finite inputs for full-batch LOO utilities')
+    if (batch_probabilities < 0).any() or (reference_probabilities < 0).any():
         raise ValueError('Probabilities must be nonnegative')
 
-    labels = labels.to(device=probabilities.device, dtype=torch.long)
-    embeddings = embeddings.to(
-        device=probabilities.device, dtype=probabilities.dtype
-    )
-    if batch_size < 2:
-        return torch.zeros(batch_size, device=probabilities.device,
-                           dtype=probabilities.dtype)
+    device = batch_probabilities.device
+    dtype = batch_probabilities.dtype
+    batch_labels = batch_labels.to(device=device, dtype=torch.long)
+    reference_labels = reference_labels.to(device=device, dtype=torch.long)
+    batch_embeddings = batch_embeddings.to(device=device, dtype=dtype)
+    reference_embeddings = reference_embeddings.to(device=device, dtype=dtype)
+    reference_probabilities = reference_probabilities.to(device=device, dtype=dtype)
 
-    augmented_embeddings = torch.cat((
-        embeddings,
-        torch.ones(batch_size, 1, device=embeddings.device,
-                   dtype=embeddings.dtype),
+    augmented_batch = torch.cat((
+        batch_embeddings,
+        torch.ones(batch_size, 1, device=device, dtype=dtype),
     ), dim=1)
-    residual = probabilities - F.one_hot(labels, num_classes=classes).to(
-        probabilities.dtype
+    augmented_reference = torch.cat((
+        reference_embeddings,
+        torch.ones(reference_size, 1, device=device, dtype=dtype),
+    ), dim=1)
+    residual = batch_probabilities - F.one_hot(
+        batch_labels, num_classes=classes
+    ).to(dtype)
+    reference_batch_similarity = augmented_reference @ augmented_batch.T
+    summed_gradient_updates = reference_batch_similarity @ residual
+
+    reference_logits = reference_probabilities.clamp_min(
+        torch.finfo(dtype).tiny
+    ).log()
+    full_batch_logits = reference_logits - learning_rate * (
+        summed_gradient_updates / batch_size
     )
-    gradients = residual.unsqueeze(2) * augmented_embeddings.unsqueeze(1)
-    utilities = torch.zeros(batch_size, device=probabilities.device,
-                            dtype=probabilities.dtype)
-    for _ in range(repeats):
-        permutation = torch.randperm(batch_size, device=probabilities.device)
-        split = (batch_size + 1) // 2
-        train_indices, eval_indices = permutation[:split], permutation[split:]
-        utilities[train_indices] += _virtual_partition_contributions(
-            augmented_embeddings, probabilities, labels, gradients,
-            train_indices, eval_indices, learning_rate,
+    full_batch_loss = F.cross_entropy(full_batch_logits, reference_labels)
+    leave_one_out_losses = torch.empty(batch_size, device=device, dtype=dtype)
+
+    if batch_size == 1:
+        leave_one_out_losses[0] = F.cross_entropy(
+            reference_logits, reference_labels
         )
-        utilities[eval_indices] += _virtual_partition_contributions(
-            augmented_embeddings, probabilities, labels, gradients,
-            eval_indices, train_indices, learning_rate,
-        )
-    utilities /= repeats
+    else:
+        chunk_size = 16
+        for start in range(0, batch_size, chunk_size):
+            stop = min(start + chunk_size, batch_size)
+            omitted_updates = (
+                reference_batch_similarity[:, start:stop].T.unsqueeze(2)
+                * residual[start:stop].unsqueeze(1)
+            )
+            leave_one_out_updates = (
+                summed_gradient_updates.unsqueeze(0) - omitted_updates
+            ) / (batch_size - 1)
+            leave_one_out_logits = (
+                reference_logits.unsqueeze(0)
+                - learning_rate * leave_one_out_updates
+            )
+            leave_one_out_losses[start:stop] = F.cross_entropy(
+                leave_one_out_logits.reshape(-1, classes),
+                reference_labels.repeat(stop - start),
+                reduction='none',
+            ).reshape(stop - start, reference_size).mean(dim=1)
+
+    utilities = leave_one_out_losses - full_batch_loss
     if not torch.isfinite(utilities).all():
-        raise FloatingPointError('Non-finite virtual LOO utilities')
+        raise FloatingPointError('Non-finite full-batch LOO utilities')
     return utilities
 
 

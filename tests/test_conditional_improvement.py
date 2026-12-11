@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from improvement_classifier import (
     ImprovementClassifier,
     ImprovementReplayBuffer,
-    compute_virtual_loo_utilities,
+    compute_full_batch_loo_utilities,
     improvement_targets_from_utilities,
 )
 from query_strategies.conditional_improvement import ConditionalImprovementStrategy
@@ -30,61 +30,82 @@ class ConditionalImprovementTests(unittest.TestCase):
             torch.zeros(3),
         ))
 
-    def test_vectorized_virtual_loo_matches_explicit_last_layer_updates(self):
+    def test_full_batch_loo_matches_explicit_last_layer_updates_on_prior_labels(self):
         torch.manual_seed(23)
-        embeddings = torch.tensor([
+        batch_embeddings = torch.tensor([
             [0.2, -0.5], [1.0, 0.3], [-0.4, 0.8], [0.7, 0.1], [-0.2, -0.6],
         ])
-        augmented = torch.cat((embeddings, torch.ones(len(embeddings), 1)), dim=1)
-        weights = torch.randn(3, augmented.shape[1])
-        probabilities = (augmented @ weights.T).softmax(dim=1)
-        labels = torch.tensor([0, 2, 1, 0, 2])
+        reference_embeddings = torch.tensor([
+            [-0.3, 0.6], [0.4, 0.9], [0.8, -0.2], [-0.7, -0.4],
+        ])
+        augmented_batch = torch.cat((
+            batch_embeddings, torch.ones(len(batch_embeddings), 1)
+        ), dim=1)
+        augmented_reference = torch.cat((
+            reference_embeddings, torch.ones(len(reference_embeddings), 1)
+        ), dim=1)
+        weights = torch.randn(3, augmented_batch.shape[1])
+        batch_probabilities = (augmented_batch @ weights.T).softmax(dim=1)
+        reference_probabilities = (
+            augmented_reference @ weights.T
+        ).softmax(dim=1)
+        batch_labels = torch.tensor([0, 2, 1, 0, 2])
+        reference_labels = torch.tensor([2, 1, 0, 2])
         learning_rate = 0.03
-        repeats = 3
-        residual = probabilities - F.one_hot(labels, 3).float()
-        gradients = residual.unsqueeze(2) * augmented.unsqueeze(1)
-
-        def explicit_contributions(train_indices, eval_indices):
-            scale = learning_rate / len(train_indices)
-            updated_weights = weights - scale * gradients[train_indices].sum(dim=0)
-            eval_labels = labels[eval_indices]
-            updated_loss = F.cross_entropy(
-                augmented[eval_indices] @ updated_weights.T, eval_labels
-            )
-            return torch.stack([
-                F.cross_entropy(
-                    augmented[eval_indices]
-                    @ (updated_weights + scale * gradients[index]).T,
-                    eval_labels,
-                ) - updated_loss
-                for index in train_indices
-            ])
-
-        torch.manual_seed(41)
-        actual = compute_virtual_loo_utilities(
-            embeddings, probabilities, labels,
-            learning_rate=learning_rate, repeats=repeats,
+        residual = batch_probabilities - F.one_hot(batch_labels, 3).float()
+        gradients = residual.unsqueeze(2) * augmented_batch.unsqueeze(1)
+        full_weights = weights - learning_rate * gradients.mean(dim=0)
+        full_loss = F.cross_entropy(
+            augmented_reference @ full_weights.T, reference_labels
         )
-        torch.manual_seed(41)
-        expected = torch.zeros(len(labels))
-        for _ in range(repeats):
-            permutation = torch.randperm(len(labels))
-            split = (len(labels) + 1) // 2
-            train_indices, eval_indices = permutation[:split], permutation[split:]
-            expected[train_indices] += explicit_contributions(train_indices, eval_indices)
-            expected[eval_indices] += explicit_contributions(eval_indices, train_indices)
-        expected /= repeats
+        expected = []
+        for index in range(len(batch_labels)):
+            keep = torch.arange(len(batch_labels)) != index
+            loo_weights = weights - learning_rate * gradients[keep].mean(dim=0)
+            loo_loss = F.cross_entropy(
+                augmented_reference @ loo_weights.T, reference_labels
+            )
+            expected.append(loo_loss - full_loss)
+
+        actual = compute_full_batch_loo_utilities(
+            batch_embeddings, batch_probabilities, batch_labels,
+            reference_embeddings, reference_probabilities, reference_labels,
+            learning_rate=learning_rate,
+        )
+        expected = torch.stack(expected)
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
 
-    def test_virtual_loo_singleton_and_degenerate_targets_are_safe(self):
-        embeddings = torch.tensor([[1.0, 2.0]])
-        probabilities = torch.tensor([[0.7, 0.3]])
-        labels = torch.tensor([0])
-        utilities = compute_virtual_loo_utilities(embeddings, probabilities, labels)
-        self.assertTrue(torch.equal(utilities, torch.zeros(1)))
+    def test_full_batch_loo_singleton_uses_no_update_as_leave_one_out(self):
+        batch_embeddings = torch.tensor([[1.0, 2.0]])
+        batch_probabilities = torch.tensor([[0.7, 0.3]])
+        batch_labels = torch.tensor([1])
+        reference_embeddings = torch.tensor([[0.5, -0.4], [-0.2, 0.6]])
+        reference_probabilities = torch.tensor([[0.6, 0.4], [0.2, 0.8]])
+        reference_labels = torch.tensor([0, 1])
+        learning_rate = 0.01
+        utilities = compute_full_batch_loo_utilities(
+            batch_embeddings, batch_probabilities, batch_labels,
+            reference_embeddings, reference_probabilities, reference_labels,
+            learning_rate=learning_rate,
+        )
+        augmented_batch = torch.cat((batch_embeddings, torch.ones(1, 1)), dim=1)
+        augmented_reference = torch.cat((
+            reference_embeddings, torch.ones(len(reference_embeddings), 1)
+        ), dim=1)
+        gradient = (
+            batch_probabilities - F.one_hot(batch_labels, 2).float()
+        ).unsqueeze(2) * augmented_batch.unsqueeze(1)
+        base_logits = reference_probabilities.log()
+        full_logits = base_logits - learning_rate * (
+            augmented_reference @ gradient[0].T
+        )
+        expected = F.cross_entropy(base_logits, reference_labels) - F.cross_entropy(
+            full_logits, reference_labels
+        )
+        torch.testing.assert_close(utilities[0], expected)
         for mode in ('sign', 'median'):
             targets = improvement_targets_from_utilities(utilities, mode)
-            self.assertTrue(torch.equal(targets, torch.zeros(1)))
+            self.assertEqual(targets.shape, (1,))
     def test_entropy_prior_uses_guidance_power_only_after_warmup(self):
         strategy = ConditionalImprovementStrategy.__new__(ConditionalImprovementStrategy)
         strategy.prior = 'entropy'

@@ -23,6 +23,8 @@ class DecalPlotTests(unittest.TestCase):
                 ('rand', 1, [0.7, 0.9]),
                 ('decal', 0, [0.7, 0.8]),
                 ('ocil', 1, [0.9, 0.9]),
+                ('decal-no-classifier', 0, [0.6, 0.7]),
+                ('decal-no-classifier', 1, [0.8, 0.8]),
             ]
             for algorithm, seed, scores in runs:
                 result_dir = root / f'{algorithm}_seed{seed}'
@@ -85,21 +87,30 @@ class DecalPlotTests(unittest.TestCase):
             show.assert_called_once_with(block=True)
             self.assertEqual(plotted_lines, [
                 ([0, 1], [80.0, 85.0]),
+                ([0, 1], [70.0, 75.0]),
                 ([0, 1], [50.0, 75.0]),
                 ([0, 1], [60.0, 80.0]),
             ])
-            self.assertEqual(plotted_labels, ['DECAL', 'BALD', 'Random'])
+            self.assertEqual(plotted_labels, [
+                'DECAL', 'DECAL w/o Classifier', 'BALD', 'Random',
+            ])
             self.assertEqual(
                 plotted_titles, ['MNIST test accuracy through budget 3']
             )
             self.assertTrue(plotted_xticks)
             self.assertTrue(all(float(tick).is_integer() for tick in plotted_xticks))
             self.assertEqual(plotted_colors[0], plot.ALGORITHM_COLORS['decal'])
+            self.assertEqual(
+                plotted_colors[1], plot.ALGORITHM_COLORS['decal-no-classifier']
+            )
             self.assertEqual(bands[0][2], plot.ALGORITHM_COLORS['decal'])
-            self.assertEqual(bands[1][2], plot.ALGORITHM_COLORS['bald'])
-            self.assertEqual(len(bands), 3)
-            self.assertAlmostEqual(bands[2][0][0], 60 - 10 * 2 ** 0.5)
-            self.assertAlmostEqual(bands[2][1][0], 60 + 10 * 2 ** 0.5)
+            self.assertEqual(
+                bands[1][2], plot.ALGORITHM_COLORS['decal-no-classifier']
+            )
+            self.assertEqual(bands[2][2], plot.ALGORITHM_COLORS['bald'])
+            self.assertEqual(len(bands), 4)
+            self.assertAlmostEqual(bands[3][0][0], 60 - 10 * 2 ** 0.5)
+            self.assertAlmostEqual(bands[3][1][0], 60 + 10 * 2 ** 0.5)
             self.assertEqual(plot.accuracy_axis_limits(
                 pd.DataFrame({'mean': [60.0], 'std': [1.0]})
             ), (55, 100))

@@ -27,13 +27,15 @@ from query_strategies import (RandomSampling, BadgeSampling, BaselineSampling,
     ActiveLearningByLearning, BaitSampling, BALDDropout)
 from query_strategies.neural_acquisition import NeuralAcquisitionStrategy
 from query_strategies.conditional_improvement import ConditionalImprovementStrategy
+from query_strategies.decal_no_classifier import DecalNoClassifierStrategy
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--alg', help='acquisition algorithm', default='rand',
                         choices=['rand', 'entropy', 'coreset', 'badge', 'bald',
-                                 'conf', 'marg', 'bait', 'baseline', 'albl', 'acquisition', 'decal'])
+                                 'conf', 'marg', 'bait', 'baseline', 'albl', 'acquisition',
+                                 'decal', 'decal-no-classifier'])
     parser.add_argument('--did', help='openML dataset index, if any', type=int, default=0)
     parser.add_argument('--lr', help='learning rate', type=float, default=1e-4)
     parser.add_argument('--model', choices=['mlp', 'resnet', 'vgg', 'lin'], default='mlp')
@@ -74,8 +76,6 @@ def main(argv=None):
                         help='power applied to classifier guidance (default: 1.0)')
     parser.add_argument('--ocil-virtual-lr', type=float, default=None,
                         help='virtual last-layer SGD learning rate (default: 0.01)')
-    parser.add_argument('--ocil-loo-repeats', type=int, default=None,
-                        help='random LOO partitions to average (default: 3)')
     parser.add_argument('--ocil-target', choices=['median', 'sign'], default=None,
                         help='binary target rule (default: sign)')
     parser.add_argument('--ocil-floor', type=float, default=0.2)
@@ -88,24 +88,28 @@ def main(argv=None):
     if opts.resume:
         saved_checkpoint = torch.load(opts.resume, map_location='cpu', weights_only=False)
         saved_config = saved_checkpoint.get('config', {})
-    opts.ocil_prior = opts.ocil_prior or saved_config.get('ocil_prior', 'entropy')
-    opts.ocil_utility = 'loo'
-    opts.ocil_guidance_power = (
-        opts.ocil_guidance_power if opts.ocil_guidance_power is not None
-        else saved_config.get('ocil_guidance_power', 1.0)
-    )
+    if opts.alg == 'decal-no-classifier':
+        if opts.ocil_prior not in (None, 'entropy'):
+            parser.error('DECAL w/o Classifier requires --ocil-prior entropy')
+        if opts.ocil_guidance_power not in (None, 0, 0.0):
+            parser.error('DECAL w/o Classifier requires --ocil-guidance-power 0')
+        opts.ocil_prior = 'entropy'
+        opts.ocil_guidance_power = 0.0
+    else:
+        opts.ocil_prior = opts.ocil_prior or saved_config.get('ocil_prior', 'entropy')
+        opts.ocil_guidance_power = (
+            opts.ocil_guidance_power if opts.ocil_guidance_power is not None
+            else saved_config.get('ocil_guidance_power', 1.0)
+        )
+    opts.ocil_utility = 'full-batch-loo'
     opts.ocil_virtual_lr = (
         opts.ocil_virtual_lr if opts.ocil_virtual_lr is not None
         else saved_config.get('ocil_virtual_lr', 0.01)
     )
-    opts.ocil_loo_repeats = (
-        opts.ocil_loo_repeats if opts.ocil_loo_repeats is not None
-        else saved_config.get('ocil_loo_repeats', 3)
-    )
     if opts.ocil_target is None:
         opts.ocil_target = saved_config.get(
             'ocil_target',
-            'median' if opts.alg != 'decal' else 'sign',
+            'median' if opts.alg not in ('decal', 'decal-no-classifier') else 'sign',
         )
     defaults = (500, 500, 5000) if opts.did == 0 and opts.data == 'CIFAR10' else (100, 100, 1000)
     if opts.alg == 'acquisition' and opts.did == 0 and opts.data == 'MNIST':
@@ -136,6 +140,8 @@ def main(argv=None):
             parser.error('acquisition requires --val-per-round > 0 and --dropout > 0')
     if opts.alg == 'decal' and opts.val_per_round != 0:
         parser.error('DECAL requires --val-per-round 0')
+    if opts.alg == 'decal-no-classifier' and opts.val_per_round != 0:
+        parser.error('DECAL w/o Classifier requires --val-per-round 0')
     if (opts.acq_hidden < 1 or not math.isfinite(opts.acq_lr) or opts.acq_lr <= 0
             or not math.isfinite(opts.acq_temperature) or opts.acq_temperature <= 0
             or not 0 <= opts.acq_baseline_decay < 1):
@@ -149,7 +155,7 @@ def main(argv=None):
             or not math.isfinite(opts.ocil_guidance_power)
             or opts.ocil_guidance_power < 0
             or not math.isfinite(opts.ocil_virtual_lr)
-            or opts.ocil_virtual_lr <= 0 or opts.ocil_loo_repeats < 1):
+            or opts.ocil_virtual_lr <= 0):
         parser.error('Invalid DECAL hyperparameters')
     if opts.device == 'cuda' and not torch.cuda.is_available():
         parser.error('CUDA is unavailable; use --device cpu or auto')
@@ -283,7 +289,6 @@ def main(argv=None):
     args['ocil_utility'] = opts.ocil_utility
     args['ocil_guidance_power'] = opts.ocil_guidance_power
     args['ocil_virtual_lr'] = opts.ocil_virtual_lr
-    args['ocil_loo_repeats'] = opts.ocil_loo_repeats
     if opts.max_epochs is not None:
         args['max_epochs'] = opts.max_epochs
     args['loader_tr_args']['num_workers'] = opts.workers
@@ -376,6 +381,11 @@ def main(argv=None):
             strategy = ConditionalImprovementStrategy(
                 X_pool, Y_pool, idxs_lb, net, handler, args
             )
+    elif opts.alg == 'decal-no-classifier':
+        with acquisition_rng(opts.seed, 0x0C11):
+            strategy = DecalNoClassifierStrategy(
+                X_pool, Y_pool, idxs_lb, net, handler, args
+            )
     else:
         print('choose a valid acquisition function', flush=True)
         raise ValueError
@@ -405,6 +415,7 @@ def main(argv=None):
     policy = None
     acquisition_history = None
     improvement_state = strategy if opts.alg == 'decal' else None
+    strategy_state = strategy if opts.alg == 'decal-no-classifier' else None
     if opts.alg == 'acquisition':
         with acquisition_rng(opts.seed, 0xAC01):
             policy = AcquisitionPolicy(strategy.point_feature_dim, strategy.device,
@@ -442,11 +453,16 @@ def main(argv=None):
                 raise ValueError('Resume checkpoint is missing DECAL state')
             improvement_state.load_state_dict(saved['improvement_state'])
             acquisition_history = saved.get('acquisition_history') or []
+        if strategy_state is not None:
+            if saved.get('strategy_state') is None:
+                raise ValueError('Resume checkpoint is missing DECAL w/o Classifier state')
+            strategy_state.load_state_dict(saved['strategy_state'])
         latest_val_ce = history[-1].get('val_ce_after')
         restore_rng(saved['rng'])
         save_round(output, strategy, config, fingerprint, history, selections,
                    pool_state, policy, acquisition_history,
-                   improvement_state=improvement_state)
+                   improvement_state=improvement_state,
+                   strategy_state=strategy_state)
     elif (output / 'checkpoint.pt').exists():
         parser.error('Output already has a checkpoint: use --resume or a new --output')
     (output / 'config.json').write_text(json.dumps(config, indent=2), encoding='utf-8')
@@ -597,7 +613,8 @@ def main(argv=None):
         snapshot = trajectory = None
         save_round(output, strategy, config, fingerprint, history, selections,
                    pool_state, policy, acquisition_history,
-                   improvement_state=improvement_state)
+                   improvement_state=improvement_state,
+                   strategy_state=strategy_state)
         print(f'{labels_total}\ttrain={labels_train} val={labels_val}'
               f'\ttesting accuracy {accuracy:.6f}', flush=True)
         gc.collect()

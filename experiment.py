@@ -80,7 +80,7 @@ def write_results(directory, history):
 
 def save_round(directory, strategy, config, fingerprint, history, selections,
                pool_state=None, acquisition=None, acquisition_history=None,
-               improvement_state=None):
+               improvement_state=None, strategy_state=None):
     target = Path(directory) / 'checkpoint.pt'
     temporary = target.with_suffix('.pt.tmp')
     checkpoint = {
@@ -97,6 +97,8 @@ def save_round(directory, strategy, config, fingerprint, history, selections,
         'improvement_state': (improvement_state.state_dict()
                               if improvement_state is not None else None),
     }
+    if strategy_state is not None:
+        checkpoint['strategy_state'] = strategy_state.state_dict()
     torch.save(checkpoint, temporary)
     temporary.replace(target)
     write_results(directory, history)
@@ -128,7 +130,7 @@ def validate_resume(saved, config, fingerprint):
                        'ocil_selection': 'badge',
                        'ocil_use_labeled_distance': 1,
                        'ocil_prior': 'badge', 'ocil_guidance_power': 1.0,
-                       'ocil_virtual_lr': 0.01, 'ocil_loo_repeats': 3}
+                       'ocil_virtual_lr': 0.01}
     legacy_defaults['ocil_utility'] = (
         'alignment' if saved_config.get('alg') in ('ocil', 'decal')
         and 'ocil_utility' not in saved_config else 'loo'

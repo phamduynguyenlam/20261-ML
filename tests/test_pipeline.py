@@ -320,7 +320,7 @@ class PipelineTests(unittest.TestCase):
         )
         self.assertEqual(full['config']['alg'], 'decal')
         self.assertEqual(full['config']['ocil_prior'], 'entropy')
-        self.assertEqual(full['config']['ocil_utility'], 'loo')
+        self.assertEqual(full['config']['ocil_utility'], 'full-batch-loo')
         self.assertEqual(full['config']['ocil_target'], 'sign')
         self.assertEqual(first['improvement_state']['completed_rounds'], 1)
         resumed, resumed_directory = self.execute(
@@ -332,6 +332,10 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(full['improvement_state']['completed_rounds'], 2)
         self.assertEqual(full['improvement_state']['update_count'],
                          resumed['improvement_state']['update_count'])
+        self.assertEqual(
+            [entry['reference_size'] for entry in full['acquisition_history']],
+            [6, 10],
+        )
         def without_times(history):
             return [{key: value for key, value in item.items()
                      if not key.endswith('_seconds')} for item in history]
@@ -365,6 +369,51 @@ class PipelineTests(unittest.TestCase):
                 'decal-legacy', 'decal',
                 ['--nEnd', '14', '--rounds', '2', '--resume', str(checkpoint_path)],
             )
+
+    def test_decal_rejects_split_loo_checkpoint(self):
+        _, directory = self.execute(
+            'decal-split-loo', 'decal', ['--nEnd', '14', '--rounds', '1'],
+        )
+        checkpoint_path = directory / 'checkpoint.pt'
+        checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+        checkpoint['config']['ocil_utility'] = 'loo'
+        torch.save(checkpoint, checkpoint_path)
+
+        with self.assertRaisesRegex(ValueError, 'ocil_utility'):
+            self.execute(
+                'decal-split-loo', 'decal',
+                ['--nEnd', '14', '--rounds', '2', '--resume', str(checkpoint_path)],
+            )
+
+    def test_decal_no_classifier_checkpoint_resume(self):
+        common = [
+            '--nEnd', '14', '--ocil-warmup-rounds', '1',
+            '--ocil-exploration', '0.2', '--ocil-guidance-power', '0',
+        ]
+        full, _ = self.execute(
+            'decal-no-classifier-full', 'decal-no-classifier',
+            [*common, '--rounds', '2'],
+        )
+        first, directory = self.execute(
+            'decal-no-classifier-resume', 'decal-no-classifier',
+            [*common, '--rounds', '1'],
+        )
+        self.assertEqual(first['strategy_state']['completed_rounds'], 1)
+        self.assertIsNone(full['improvement_state'])
+        self.assertEqual(full['strategy_state']['completed_rounds'], 2)
+        self.assertNotIn('ocil_utility_mean', pd.read_csv(
+            directory / 'metrics.csv'
+        ).columns)
+
+        resumed, resumed_directory = self.execute(
+            'decal-no-classifier-resume', 'decal-no-classifier',
+            [*common, '--resume', str(directory / 'checkpoint.pt')],
+        )
+        self.assertEqual(full['selections'], resumed['selections'])
+        self.assertEqual(
+            full['strategy_state'], resumed['strategy_state']
+        )
+        self.assertFalse((resumed_directory / 'acquisition_history.json').exists())
 
     def test_decal_does_not_read_unqueried_pool_labels(self):
         X, Y, X_test, Y_test = self.data
@@ -424,7 +473,7 @@ class PipelineTests(unittest.TestCase):
             'run_experiments.py', '--algorithms', 'decal', '--seeds', '0',
             '--ocil-prior', 'entropy',
             '--ocil-guidance-power', '2', '--ocil-virtual-lr', '0.03',
-            '--ocil-loo-repeats', '5', '--ocil-target', 'median',
+            '--ocil-target', 'median',
         ]), patch.object(run_experiments.subprocess, 'run') as subprocess_run:
             run_experiments.main()
         command = subprocess_run.call_args.args[0]
@@ -432,11 +481,26 @@ class PipelineTests(unittest.TestCase):
                 ('--ocil-prior', 'entropy'),
                 ('--ocil-guidance-power', '2.0'),
                 ('--ocil-virtual-lr', '0.03'),
-                ('--ocil-loo-repeats', '5'),
                 ('--ocil-target', 'median')):
             self.assertEqual(command[command.index(flag) + 1], value)
         self.assertNotIn('--ocil-utility', command)
+        self.assertNotIn('--ocil-loo-repeats', command)
         self.assertEqual(command[command.index('--trunc') + 1], '10000')
+
+    def test_runner_forwards_decal_no_classifier(self):
+        from scripts import run_experiments
+
+        with patch('sys.argv', [
+            'run_experiments.py', '--algorithms', 'decal-no-classifier',
+            '--seeds', '0', '--ocil-warmup-rounds', '2',
+            '--ocil-exploration', '0.25',
+        ]), patch.object(run_experiments.subprocess, 'run') as subprocess_run:
+            run_experiments.main()
+        command = subprocess_run.call_args.args[0]
+        self.assertEqual(command[command.index('--alg') + 1], 'decal-no-classifier')
+        self.assertEqual(command[command.index('--ocil-warmup-rounds') + 1], '2')
+        self.assertEqual(command[command.index('--ocil-exploration') + 1], '0.25')
+        self.assertEqual(command[command.index('--val-per-round') + 1], '0')
 
     def test_default_truncation_limits_dataset_to_10000(self):
         data = (
