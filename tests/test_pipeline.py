@@ -323,6 +323,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(full['config']['ocil_top_k'], 100)
         self.assertEqual(full['config']['ocil_utility'], 'full-batch-loo')
         self.assertEqual(full['config']['ocil_target'], 'sign')
+        self.assertEqual(full['config']['ocil_objective'], 'classification')
         self.assertEqual(first['improvement_state']['completed_rounds'], 1)
         resumed, resumed_directory = self.execute(
             'decal-resumed', 'decal',
@@ -353,6 +354,60 @@ class PipelineTests(unittest.TestCase):
                     'ocil_classifier_score_mean', 'ocil_classifier_score_std',
                     'ocil_contribution_seconds'):
             self.assertIn(key, pd.read_csv(resumed_directory / 'metrics.csv').columns)
+
+    def test_decal_regression_supports_all_priors_and_resume_compatibility(self):
+        common = [
+            '--nEnd', '14', '--ocil-objective', 'regression',
+            '--ocil-warmup-rounds', '0', '--ocil-epochs', '1',
+            '--ocil-minibatch', '4', '--ocil-use-labeled-distance', '0',
+            '--ocil-exploration', '0.25',
+        ]
+        full_entropy = None
+        for prior in ('entropy', 'badge', 'entropy-topk'):
+            extra = [*common, '--ocil-prior', prior]
+            if prior == 'entropy-topk':
+                extra += ['--ocil-top-k', '8']
+            result, _ = self.execute(f'decal-regression-{prior}', 'decal', extra)
+            if prior == 'entropy':
+                full_entropy = result
+            self.assertEqual(result['config']['ocil_objective'], 'regression')
+            self.assertEqual(len(result['acquisition_history']), 2)
+            guided_details = result['acquisition_history'][1]
+            self.assertIsNotNone(guided_details['predicted_utility_mean'])
+            self.assertIsNotNone(guided_details['guidance_score_mean'])
+            self.assertIn('pre_update_spearman', guided_details)
+            self.assertIn('pre_update_pearson', guided_details)
+            self.assertIn('pre_update_mae', guided_details)
+            self.assertIn('pre_update_mse', guided_details)
+            if prior == 'entropy-topk':
+                self.assertEqual(guided_details['candidate_pool_size'], 8)
+                self.assertEqual(guided_details['exploitation_count'], 3)
+                self.assertEqual(guided_details['exploration_count'], 1)
+
+        partial, directory = self.execute(
+            'decal-regression-resume', 'decal',
+            [*common, '--rounds', '1', '--ocil-prior', 'entropy'],
+        )
+        self.assertEqual(partial['config']['ocil_objective'], 'regression')
+        resumed, _ = self.execute(
+            'decal-regression-resume', 'decal',
+            [*common, '--ocil-prior', 'entropy',
+             '--resume', str(directory / 'checkpoint.pt')],
+        )
+        self.assertEqual(len(resumed['history']), 3)
+        self.assertEqual(resumed['improvement_state']['completed_rounds'], 2)
+        self.assertEqual(resumed['selections'], full_entropy['selections'])
+        self.assertEqual(
+            [row['accuracy'] for row in resumed['history']],
+            [row['accuracy'] for row in full_entropy['history']],
+        )
+        with self.assertRaisesRegex(ValueError, 'configuration differs'):
+            self.execute(
+                'decal-regression-resume', 'decal',
+                ['--nEnd', '14', '--ocil-objective', 'classification',
+                 '--ocil-prior', 'entropy',
+                 '--resume', str(directory / 'checkpoint.pt')],
+            )
 
     def test_decal_rejects_legacy_alignment_checkpoint(self):
         _, directory = self.execute(
@@ -386,10 +441,29 @@ class PipelineTests(unittest.TestCase):
                 ['--nEnd', '14', '--rounds', '2', '--resume', str(checkpoint_path)],
             )
 
+    def test_decal_rejects_pre_reranking_entropy_topk_checkpoint(self):
+        _, directory = self.execute(
+            'decal-old-topk', 'decal',
+            ['--nEnd', '14', '--rounds', '1', '--ocil-prior', 'entropy-topk',
+             '--ocil-top-k', '4'],
+        )
+        checkpoint_path = directory / 'checkpoint.pt'
+        checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+        checkpoint['config'].pop('ocil_acquisition_version')
+        torch.save(checkpoint, checkpoint_path)
+
+        with self.assertRaisesRegex(ValueError, 'ocil_acquisition_version'):
+            self.execute(
+                'decal-old-topk', 'decal',
+                ['--nEnd', '14', '--rounds', '2', '--ocil-prior', 'entropy-topk',
+                 '--ocil-top-k', '4', '--resume', str(checkpoint_path)],
+            )
+
     def test_decal_no_classifier_checkpoint_resume(self):
         common = [
             '--nEnd', '14', '--ocil-warmup-rounds', '1',
             '--ocil-exploration', '0.2', '--ocil-guidance-power', '0',
+            '--ocil-prior', 'entropy-topk', '--ocil-top-k', '10',
         ]
         full, _ = self.execute(
             'decal-no-classifier-full', 'decal-no-classifier',
@@ -402,9 +476,15 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(first['strategy_state']['completed_rounds'], 1)
         self.assertIsNone(full['improvement_state'])
         self.assertEqual(full['strategy_state']['completed_rounds'], 2)
-        self.assertNotIn('ocil_utility_mean', pd.read_csv(
-            directory / 'metrics.csv'
-        ).columns)
+        self.assertEqual(full['acquisition_history'][0]['candidate_pool_size'], 18)
+        self.assertEqual(full['acquisition_history'][0]['exploitation_count'], 0)
+        self.assertEqual(full['acquisition_history'][0]['exploration_count'], 4)
+        self.assertEqual(full['acquisition_history'][1]['candidate_pool_size'], 10)
+        self.assertEqual(full['acquisition_history'][1]['exploitation_count'], 3)
+        self.assertEqual(full['acquisition_history'][1]['exploration_count'], 1)
+        no_classifier_metrics = pd.read_csv(directory / 'metrics.csv')
+        self.assertIn('ocil_utility_mean', no_classifier_metrics.columns)
+        self.assertTrue(no_classifier_metrics['ocil_utility_mean'].isna().all())
 
         resumed, resumed_directory = self.execute(
             'decal-no-classifier-resume', 'decal-no-classifier',
@@ -414,7 +494,10 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(
             full['strategy_state'], resumed['strategy_state']
         )
-        self.assertFalse((resumed_directory / 'acquisition_history.json').exists())
+        self.assertTrue((resumed_directory / 'acquisition_history.json').exists())
+        self.assertEqual(
+            full['acquisition_history'], resumed['acquisition_history']
+        )
 
     def test_decal_does_not_read_unqueried_pool_labels(self):
         X, Y, X_test, Y_test = self.data
@@ -462,6 +545,12 @@ class PipelineTests(unittest.TestCase):
         )
         self.assertEqual(result['config']['ocil_prior'], 'entropy-topk')
         self.assertEqual(result['config']['ocil_top_k'], 4)
+        details = result['acquisition_history'][0]
+        self.assertEqual(details['candidate_pool_size'], 18)
+        self.assertEqual(details['exploitation_count'], 0)
+        self.assertEqual(details['exploration_count'], 4)
+        self.assertEqual(details['exploration_utility_mean'], details['utility_mean'])
+        self.assertIsNone(details['exploitation_utility_mean'])
 
     def test_runner_forwards_cifar_augmentation(self):
         from scripts import run_experiments
@@ -483,7 +572,7 @@ class PipelineTests(unittest.TestCase):
             'run_experiments.py', '--algorithms', 'decal', '--seeds', '0',
             '--ocil-prior', 'entropy-topk', '--ocil-top-k', '100',
             '--ocil-guidance-power', '2', '--ocil-virtual-lr', '0.03',
-            '--ocil-target', 'median',
+            '--ocil-target', 'median', '--ocil-objective', 'regression',
         ]), patch.object(run_experiments.subprocess, 'run') as subprocess_run:
             run_experiments.main()
         command = subprocess_run.call_args.args[0]
@@ -492,7 +581,8 @@ class PipelineTests(unittest.TestCase):
                 ('--ocil-top-k', '100'),
                 ('--ocil-guidance-power', '2.0'),
                 ('--ocil-virtual-lr', '0.03'),
-                ('--ocil-target', 'median')):
+                ('--ocil-target', 'median'),
+                ('--ocil-objective', 'regression')):
             self.assertEqual(command[command.index(flag) + 1], value)
         self.assertNotIn('--ocil-utility', command)
         self.assertNotIn('--ocil-loo-repeats', command)
@@ -504,13 +594,16 @@ class PipelineTests(unittest.TestCase):
         with patch('sys.argv', [
             'run_experiments.py', '--algorithms', 'decal-no-classifier',
             '--seeds', '0', '--ocil-warmup-rounds', '2',
-            '--ocil-exploration', '0.25',
+            '--ocil-exploration', '0.25', '--ocil-prior', 'entropy-topk',
+            '--ocil-top-k', '100',
         ]), patch.object(run_experiments.subprocess, 'run') as subprocess_run:
             run_experiments.main()
         command = subprocess_run.call_args.args[0]
         self.assertEqual(command[command.index('--alg') + 1], 'decal-no-classifier')
         self.assertEqual(command[command.index('--ocil-warmup-rounds') + 1], '2')
         self.assertEqual(command[command.index('--ocil-exploration') + 1], '0.25')
+        self.assertEqual(command[command.index('--ocil-prior') + 1], 'entropy-topk')
+        self.assertEqual(command[command.index('--ocil-top-k') + 1], '100')
         self.assertEqual(command[command.index('--val-per-round') + 1], '0')
 
     def test_default_truncation_limits_dataset_to_10000(self):

@@ -8,9 +8,18 @@ from matplotlib.axes import Axes
 import pandas as pd
 
 import plot
+from scripts.plot_results import display_label
 
 
 class DecalPlotTests(unittest.TestCase):
+    def test_plot_labels_distinguish_decal_objectives_and_ablation(self):
+        self.assertEqual(display_label('decal', 'classification'), 'DECAL')
+        self.assertEqual(display_label('decal', 'regression'), 'DECAL (regression)')
+        self.assertEqual(
+            display_label('decal-no-classifier', 'classification'),
+            'DECAL w/o Classifier',
+        )
+
     def test_plots_algorithm_means_std_round_limit_and_pdf(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

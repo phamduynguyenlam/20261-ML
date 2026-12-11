@@ -130,10 +130,16 @@ def validate_resume(saved, config, fingerprint):
                        'ocil_selection': 'badge',
                        'ocil_use_labeled_distance': 1,
                        'ocil_prior': 'badge', 'ocil_guidance_power': 1.0,
-                       'ocil_virtual_lr': 0.01, 'ocil_top_k': 100}
+                       'ocil_virtual_lr': 0.01, 'ocil_top_k': 100,
+                       'ocil_objective': 'classification'}
     legacy_defaults['ocil_utility'] = (
         'alignment' if saved_config.get('alg') in ('ocil', 'decal')
         and 'ocil_utility' not in saved_config else 'loo'
+    )
+    legacy_defaults['ocil_acquisition_version'] = (
+        'entropy-topk-classifier-sampling-v1'
+        if saved_config.get('ocil_prior') == 'entropy-topk'
+        else 'standard-prior-v1'
     )
     changes = [
         key for key in config

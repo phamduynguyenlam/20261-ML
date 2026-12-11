@@ -10,11 +10,45 @@ from improvement_classifier import (
     ImprovementReplayBuffer,
     compute_full_batch_loo_utilities,
     improvement_targets_from_utilities,
+    standardize_regression_utilities,
 )
 from query_strategies.conditional_improvement import ConditionalImprovementStrategy
 
 
 class ConditionalImprovementTests(unittest.TestCase):
+    def make_regression_observer(self, utilities, predictions):
+        strategy = ConditionalImprovementStrategy.__new__(ConditionalImprovementStrategy)
+        strategy.objective = 'regression'
+        strategy.prior = 'entropy-topk'
+        strategy.target_mode = 'sign'
+        strategy.utility_mode = 'full-batch-loo'
+        strategy.virtual_learning_rate = 0.01
+        strategy.completed_rounds = 0
+        strategy.update_count = 0
+        strategy.regression_round_count = 0
+        strategy.regression_skipped_rounds = 0
+        strategy.device = torch.device('cpu')
+        strategy.replay = ImprovementReplayBuffer(capacity=10)
+        guidance_scores = torch.tensor(predictions).sigmoid()
+        strategy.pending_snapshot = {
+            'indices': np.array([3, 5, 7]),
+            'embeddings': torch.zeros(3, 2),
+            'probabilities': torch.full((3, 2), 0.5),
+            'features': torch.arange(87, dtype=torch.float32).reshape(3, 29),
+            'classifier_scores': guidance_scores,
+            'guidance_scores': guidance_scores,
+            'predicted_utilities': torch.tensor(predictions, dtype=torch.float32),
+            'selected_entropy_mean': 0.5,
+            'candidate_pool_size': 100,
+            'selection_roles': np.array([
+                'exploitation', 'exploration', 'exploration',
+            ]),
+            'reference_embeddings': torch.zeros(4, 2),
+            'reference_probabilities': torch.full((4, 2), 0.5),
+            'reference_labels': torch.tensor([0, 1, 0, 1]),
+        }
+        return strategy
+
     def test_sign_and_median_targets(self):
         utilities = torch.tensor([-2.0, -1.0, 0.0, 1.0])
         self.assertTrue(torch.equal(
@@ -29,6 +63,25 @@ class ConditionalImprovementTests(unittest.TestCase):
             improvement_targets_from_utilities(torch.zeros(3), 'sign'),
             torch.zeros(3),
         ))
+
+    def test_regression_utilities_are_standardized_and_replay_preserves_raw_values(self):
+        utilities = torch.tensor([-1.0, 1.0, 3.0])
+        standardized, standard_deviation = standardize_regression_utilities(utilities)
+        expected = (utilities - utilities.mean()) / utilities.std(unbiased=False)
+        torch.testing.assert_close(standardized, expected, rtol=0, atol=1e-7)
+        torch.testing.assert_close(
+            standard_deviation, utilities.std(unbiased=False)
+        )
+
+        features = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+        replay = ImprovementReplayBuffer(capacity=4)
+        replay.add(features, standardized, utilities, round_index=3)
+        replay_features, replay_targets = replay.tensors()
+        torch.testing.assert_close(replay_features, features)
+        torch.testing.assert_close(replay_targets, standardized)
+        torch.testing.assert_close(
+            torch.stack([entry['utility'] for entry in replay.entries]), utilities
+        )
 
     def test_full_batch_loo_matches_explicit_last_layer_updates_on_prior_labels(self):
         torch.manual_seed(23)
@@ -122,7 +175,7 @@ class ConditionalImprovementTests(unittest.TestCase):
             return int(available[0])
 
         with patch('numpy.random.choice', side_effect=choose):
-            selected = strategy._select_with_prior(
+            selected, _ = strategy._select_with_prior(
                 probabilities, np.zeros((3, 2)), entropy, scores, 2, guided=True
             )
         expected = entropy * (strategy.floor + (1 - strategy.floor) * scores) ** 2
@@ -138,10 +191,11 @@ class ConditionalImprovementTests(unittest.TestCase):
         np.testing.assert_allclose(choices[-1][1], expected_warmup)
         self.assertEqual(len(set(selected)), 2)
 
-    def test_entropy_topk_filters_candidates_and_uses_classifier_probabilities(self):
+    def test_entropy_topk_warmup_samples_from_the_full_unlabeled_pool(self):
         strategy = ConditionalImprovementStrategy.__new__(ConditionalImprovementStrategy)
         strategy.prior = 'entropy-topk'
         strategy.top_k = 2
+        strategy.exploration = 0.1
         probabilities = np.full((4, 2), 0.5)
         entropy = np.array([0.1, 0.9, 0.8, 0.7])
         scores = np.array([0.99, 0.2, 0.8, 0.1])
@@ -152,20 +206,209 @@ class ConditionalImprovementTests(unittest.TestCase):
             return int(available[0])
 
         with patch('numpy.random.choice', side_effect=choose):
-            selected = strategy._select_with_prior(
-                probabilities, np.zeros((4, 2)), entropy, scores, 2, guided=True
+            selected, details = strategy._select_with_prior(
+                probabilities, np.zeros((4, 2)), entropy, scores, 2, guided=False
             )
-        self.assertEqual(selected.tolist(), [1, 2])
-        self.assertTrue(set(selected).issubset({1, 2}))
-        np.testing.assert_allclose(choices[0][1], [0.2, 0.8])
-        self.assertEqual(len(choices[1][0]), 1)
+        self.assertEqual(selected.tolist(), [0, 1])
+        np.testing.assert_array_equal(choices[0][0], [0, 1, 2, 3])
+        np.testing.assert_allclose(choices[0][1], entropy / entropy.sum())
+        self.assertEqual(details['candidate_pool_size'], 4)
+        np.testing.assert_array_equal(details['selection_roles'], ['exploration'] * 2)
 
-        choices.clear()
+    def test_entropy_topk_reranks_then_explores_over_the_full_pool(self):
+        strategy = ConditionalImprovementStrategy.__new__(ConditionalImprovementStrategy)
+        strategy.prior = 'entropy-topk'
+        strategy.top_k = 2
+        strategy.exploration = 0.5
+        probabilities = np.full((5, 2), 0.5)
+        entropy = np.array([0.9, 0.8, 0.7, 0.6, 0.5])
+        scores = np.array([0.2, 0.9, 0.99, 0.1, 0.4])
+        choices = []
+
+        def choose(available, p=None):
+            choices.append((available.copy(), p.copy()))
+            return int(available[0])
+
         with patch('numpy.random.choice', side_effect=choose):
-            strategy._select_with_prior(
-                probabilities, np.zeros((4, 2)), entropy, scores, 1, guided=False
+            selected, details = strategy._select_with_prior(
+                probabilities, np.zeros((5, 2)), entropy, scores, 4, guided=True
             )
-        np.testing.assert_allclose(choices[0][1], [0.9 / 1.7, 0.8 / 1.7])
+        self.assertEqual(selected.tolist(), [1, 0, 2, 3])
+        self.assertEqual(details['candidate_pool_size'], 2)
+        self.assertEqual(details['selection_roles'].tolist(), [
+            'exploitation', 'exploitation', 'exploration', 'exploration',
+        ])
+        np.testing.assert_array_equal(choices[0][0], [2, 3, 4])
+        np.testing.assert_allclose(
+            choices[0][1], np.array([0.7, 0.6, 0.5]) / 1.8
+        )
+        self.assertEqual(details['selection_roles'].tolist().count('exploitation'), 2)
+
+    def test_entropy_topk_uses_eighteen_exploitation_and_two_exploration_for_batch_20(self):
+        strategy = ConditionalImprovementStrategy.__new__(ConditionalImprovementStrategy)
+        strategy.prior = 'entropy-topk'
+        strategy.top_k = 100
+        strategy.exploration = 0.1
+        entropy = np.arange(120, 0, -1, dtype=np.float64)
+        scores = np.linspace(0.0, 1.0, len(entropy))
+        probabilities = np.full((len(entropy), 2), 0.5)
+
+        with patch(
+                'numpy.random.choice',
+                side_effect=lambda available, p=None: int(available[0])):
+            selected, details = strategy._select_with_prior(
+                probabilities, np.zeros((len(entropy), 2)), entropy,
+                scores, 20, guided=True,
+            )
+
+        self.assertEqual(len(selected), 20)
+        self.assertEqual(len(np.unique(selected)), 20)
+        self.assertEqual(details['candidate_pool_size'], 100)
+        self.assertEqual(np.count_nonzero(
+            details['selection_roles'] == 'exploitation'
+        ), 18)
+        self.assertEqual(np.count_nonzero(
+            details['selection_roles'] == 'exploration'
+        ), 2)
+
+    def test_regression_outputs_use_sigmoid_guidance_and_raw_topk_ranking(self):
+        strategy = ConditionalImprovementStrategy.__new__(ConditionalImprovementStrategy)
+        strategy.objective = 'regression'
+        outputs = torch.tensor([-2.0, -0.5, 3.0])
+
+        for prior in ('entropy', 'badge'):
+            strategy.prior = prior
+            scores, guidance = strategy._scores_from_outputs(outputs)
+            torch.testing.assert_close(scores, outputs.sigmoid())
+            torch.testing.assert_close(guidance, outputs.sigmoid())
+
+        strategy.prior = 'entropy-topk'
+        strategy.top_k = 2
+        strategy.exploration = 0.0
+        scores, guidance = strategy._scores_from_outputs(outputs)
+        torch.testing.assert_close(scores, outputs)
+        torch.testing.assert_close(guidance, outputs.sigmoid())
+        selected, _ = strategy._select_with_prior(
+            np.full((3, 2), 0.5), np.zeros((3, 1)),
+            np.array([0.9, 0.8, 0.7]), scores.numpy(), 1, guided=True,
+        )
+        np.testing.assert_array_equal(selected, [1])
+
+    def test_regression_update_uses_raw_outputs_and_huber_delta_one(self):
+        strategy = ConditionalImprovementStrategy.__new__(ConditionalImprovementStrategy)
+        strategy.objective = 'regression'
+        strategy.device = torch.device('cpu')
+        strategy.replay = ImprovementReplayBuffer(capacity=4)
+        features = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
+        targets = torch.tensor([-1.0, 1.0])
+        strategy.replay.add(features, targets, torch.tensor([-2.0, 2.0]), 0)
+        strategy.improvement_classifier = ImprovementClassifier(input_dim=2, hidden=4)
+        with torch.no_grad():
+            strategy.improvement_classifier.net[-1].weight.zero_()
+            strategy.improvement_classifier.net[-1].bias.fill_(-0.5)
+        strategy.optimizer = torch.optim.Adam(
+            strategy.improvement_classifier.parameters(), lr=0.001
+        )
+        strategy.epochs = 1
+        strategy.minibatch = 2
+        strategy.update_count = 0
+        raw_outputs = strategy.improvement_classifier(features).detach()
+        self.assertTrue(torch.all(raw_outputs < 0))
+        original_huber_loss = F.huber_loss
+        calls = []
+
+        def capture_huber(input_values, target_values, delta):
+            calls.append((input_values.detach().clone(), target_values.clone(), delta))
+            return original_huber_loss(input_values, target_values, delta=delta)
+
+        with patch(
+                'query_strategies.conditional_improvement.F.huber_loss',
+                side_effect=capture_huber,
+        ), patch(
+                'query_strategies.conditional_improvement.torch.randperm',
+                side_effect=lambda length, device: torch.arange(length, device=device),
+        ):
+            loss = strategy.update_improvement_classifier()
+
+        self.assertTrue(np.isfinite(loss))
+        self.assertEqual(len(calls), 1)
+        torch.testing.assert_close(calls[0][0], raw_outputs)
+        torch.testing.assert_close(calls[0][1], targets)
+        self.assertEqual(calls[0][2], 1.0)
+        self.assertEqual(strategy.update_count, 1)
+
+    def test_regression_metrics_are_preupdate_and_store_batch_targets(self):
+        utilities = torch.tensor([-1.0, 1.0, 3.0])
+        predictions = [-2.0, 0.5, 2.0]
+        strategy = self.make_regression_observer(utilities, predictions)
+        features = strategy.pending_snapshot['features'].clone()
+        with patch(
+                'query_strategies.conditional_improvement.compute_full_batch_loo_utilities',
+                return_value=utilities,
+        ), patch.object(
+                strategy, 'update_improvement_classifier', return_value=0.42
+        ) as update:
+            details = strategy.observe([3, 5, 7], [0, 1, 1], round_index=1)
+
+        standardized, _ = standardize_regression_utilities(utilities)
+        self.assertEqual(details['pre_update_spearman'], 1.0)
+        self.assertEqual(details['pre_update_auroc'], 1.0)
+        self.assertIsNotNone(details['pre_update_pearson'])
+        self.assertAlmostEqual(
+            details['pre_update_mae'],
+            float(np.mean(np.abs(np.asarray(predictions) - standardized.numpy()))),
+        )
+        self.assertAlmostEqual(
+            details['pre_update_mse'],
+            float(np.mean(np.square(np.asarray(predictions) - standardized.numpy()))),
+        )
+        self.assertAlmostEqual(details['raw_utility_mean'], 1.0)
+        self.assertEqual(details['exploitation_utility_mean'], -1.0)
+        self.assertEqual(details['exploration_utility_mean'], 2.0)
+        self.assertEqual(details['regression_training_loss'], 0.42)
+        self.assertFalse(details['regression_update_skipped'])
+        self.assertEqual(details['regression_skipped_update_fraction'], 0.0)
+        update.assert_called_once()
+        replay_features, replay_targets = strategy.replay.tensors()
+        torch.testing.assert_close(replay_features, features)
+        torch.testing.assert_close(replay_targets, standardized)
+        torch.testing.assert_close(
+            torch.stack([entry['utility'] for entry in strategy.replay.entries]),
+            utilities,
+        )
+
+    def test_degenerate_regression_round_skips_update_and_returns_null_metrics(self):
+        utilities = torch.zeros(3)
+        strategy = self.make_regression_observer(utilities, [0.0, 0.0, 0.0])
+        with patch(
+                'query_strategies.conditional_improvement.compute_full_batch_loo_utilities',
+                return_value=utilities,
+        ), patch.object(strategy, 'update_improvement_classifier') as update:
+            details = strategy.observe([3, 5, 7], [0, 1, 1], round_index=1)
+
+        update.assert_not_called()
+        self.assertTrue(details['regression_update_skipped'])
+        self.assertEqual(details['regression_skipped_update_fraction'], 1.0)
+        self.assertIsNone(details['pre_update_spearman'])
+        self.assertIsNone(details['pre_update_pearson'])
+        self.assertIsNone(details['pre_update_auroc'])
+        self.assertEqual(len(strategy.replay), 0)
+
+    def test_subthreshold_regression_target_variance_skips_replay_update(self):
+        utilities = torch.tensor([0.0, 1e-9, 0.0])
+        strategy = self.make_regression_observer(
+            utilities, [-0.1, 0.2, 0.3]
+        )
+        with patch(
+                'query_strategies.conditional_improvement.compute_full_batch_loo_utilities',
+                return_value=utilities,
+        ), patch.object(strategy, 'update_improvement_classifier') as update:
+            details = strategy.observe([3, 5, 7], [0, 1, 1], round_index=1)
+
+        self.assertLess(details['raw_utility_std'], 1e-8)
+        self.assertTrue(details['regression_update_skipped'])
+        self.assertEqual(len(strategy.replay), 0)
+        update.assert_not_called()
 
     def test_replay_buffer_is_bounded_and_round_trips(self):
         buffer = ImprovementReplayBuffer(capacity=3)

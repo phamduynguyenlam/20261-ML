@@ -70,6 +70,9 @@ def load_runs(result_roots):
         algorithm = config.get('alg')
         if algorithm == 'ocil':
             algorithm = 'decal'
+        objective = config.get('ocil_objective', 'classification')
+        if objective not in ('classification', 'regression'):
+            raise ValueError(f'{result_dir} has unsupported DECAL objective {objective!r}')
         if algorithm not in ALGORITHM_LABELS:
             raise ValueError(f'{result_dir} has unsupported algorithm {algorithm!r}')
         current_settings = {key: config.get(key) for key in CONFIG_KEYS}
@@ -80,7 +83,7 @@ def load_runs(result_roots):
             raise ValueError('Runs have different dataset or training configurations')
 
         seed = int(config['seed'])
-        run_key = (algorithm, seed)
+        run_key = (algorithm, objective, seed)
         if run_key in seen_runs:
             raise ValueError(f'Duplicate run for {algorithm}, seed {seed}')
         seen_runs.add(run_key)
@@ -105,6 +108,7 @@ def load_runs(result_roots):
             raise ValueError(f'{metrics_path} contains accuracy outside [0, 1]')
         frames.append(pd.DataFrame({
             'algorithm': algorithm,
+            'objective': objective,
             'seed': seed,
             'round': rounds,
             'labels_total': budgets,
@@ -112,7 +116,9 @@ def load_runs(result_roots):
         }))
 
     frame = pd.concat(frames, ignore_index=True)
-    seed_sets = frame.groupby('algorithm')['seed'].agg(lambda values: set(values))
+    seed_sets = frame.groupby(['algorithm', 'objective'])['seed'].agg(
+        lambda values: set(values)
+    )
     if any(seeds != seed_sets.iloc[0] for seeds in seed_sets.iloc[1:]):
         raise ValueError('Algorithms do not have the same set of seeds')
     return frame, settings
@@ -161,29 +167,36 @@ def main(argv=None):
     if frame.empty:
         parser.error('No plottable algorithms remain after excluding BADGE')
 
-    summary = frame.groupby(['algorithm', 'round'])['accuracy_percent'].agg(
-        ['mean', 'std']
-    ).fillna(0)
+    summary = frame.groupby(
+        ['algorithm', 'objective', 'round']
+    )['accuracy_percent'].agg(['mean', 'std']).fillna(0)
     last_round = int(frame['round'].max())
     last_budget = int(
         frame.loc[frame['round'] == last_round, 'labels_total'].iloc[0]
     )
     fig, ax = plt.subplots(figsize=(9, 5.5))
-    available_algorithms = set(frame['algorithm'].unique())
+    available_groups = set(zip(frame['algorithm'], frame['objective']))
     for algorithm in ALGORITHM_ORDER:
-        if algorithm not in available_algorithms:
-            continue
-        rows = summary.loc[algorithm]
-        label = ALGORITHM_LABELS[algorithm]
-        ax.plot(rows.index, rows['mean'], marker='o', markersize=3.5,
-                linewidth=2, color=ALGORITHM_COLORS[algorithm], label=label)
-        ax.fill_between(
-            rows.index,
-            rows['mean'] - rows['std'],
-            rows['mean'] + rows['std'],
-            color=ALGORITHM_COLORS[algorithm],
-            alpha=0.15,
-        )
+        for objective in ('classification', 'regression'):
+            if (algorithm, objective) not in available_groups:
+                continue
+            rows = summary.loc[(algorithm, objective)]
+            label = ALGORITHM_LABELS[algorithm]
+            if algorithm == 'decal' and objective == 'regression':
+                label = 'DECAL (regression)'
+            ax.plot(
+                rows.index, rows['mean'], marker='o', markersize=3.5,
+                linewidth=2, color=ALGORITHM_COLORS[algorithm],
+                linestyle='--' if objective == 'regression' else '-',
+                label=label,
+            )
+            ax.fill_between(
+                rows.index,
+                rows['mean'] - rows['std'],
+                rows['mean'] + rows['std'],
+                color=ALGORITHM_COLORS[algorithm],
+                alpha=0.15,
+            )
     y_min, y_max = accuracy_axis_limits(summary)
     ax.set(
         title=(f"{settings['data']} test accuracy by acquisition round"

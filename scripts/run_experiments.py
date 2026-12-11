@@ -38,6 +38,9 @@ def main():
     parser.add_argument('--ocil-replay-size', type=int, default=2048)
     parser.add_argument('--ocil-minibatch', type=int, default=64)
     parser.add_argument('--ocil-warmup-rounds', type=int, default=3)
+    parser.add_argument('--ocil-objective', choices=['classification', 'regression'],
+                        default='classification',
+                        help='acquisition learner objective')
     parser.add_argument('--ocil-prior',
                         choices=['badge', 'entropy', 'entropy-topk'], default=None,
                         help='acquisition prior (default: entropy)')
@@ -97,11 +100,19 @@ def main():
                 and (not math.isfinite(args.ocil_virtual_lr)
                      or args.ocil_virtual_lr <= 0))):
         parser.error('Invalid DECAL guidance/virtual-utility hyperparameters')
-    if args.ocil_prior == 'entropy-topk' and args.ocil_top_k < args.nQuery:
-        parser.error('--ocil-top-k must be at least nQuery for the entropy-topk prior')
+    if (any(alg in ('decal', 'decal-no-classifier') for alg in args.algorithms)
+            and args.ocil_prior == 'entropy-topk'
+            and args.ocil_top_k < math.floor(
+                (1.0 - args.ocil_exploration) * args.nQuery
+            )):
+        parser.error('--ocil-top-k must cover the entropy-topk exploitation quota')
     if 'decal-no-classifier' in args.algorithms:
-        if args.ocil_prior not in (None, 'entropy'):
-            parser.error('DECAL w/o Classifier requires --ocil-prior entropy')
+        if args.ocil_objective != 'classification':
+            parser.error('DECAL w/o Classifier has no acquisition objective')
+        if args.ocil_prior not in (None, 'entropy', 'entropy-topk'):
+            parser.error(
+                'DECAL w/o Classifier requires --ocil-prior entropy or entropy-topk'
+            )
         if args.ocil_guidance_power not in (None, 0, 0.0):
             parser.error('DECAL w/o Classifier requires --ocil-guidance-power 0')
         if 'decal' in args.algorithms and args.ocil_guidance_power is None:
@@ -130,6 +141,7 @@ def main():
                        '--ocil-replay-size', str(args.ocil_replay_size),
                        '--ocil-minibatch', str(args.ocil_minibatch),
                        '--ocil-warmup-rounds', str(args.ocil_warmup_rounds),
+                       '--ocil-objective', args.ocil_objective,
                        '--ocil-top-k', str(args.ocil_top_k),
                        '--ocil-floor', str(args.ocil_floor),
                        '--ocil-exploration', str(args.ocil_exploration),

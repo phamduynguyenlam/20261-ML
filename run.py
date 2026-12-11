@@ -70,6 +70,9 @@ def main(argv=None):
     parser.add_argument('--ocil-replay-size', type=int, default=2048)
     parser.add_argument('--ocil-minibatch', type=int, default=64)
     parser.add_argument('--ocil-warmup-rounds', type=int, default=3)
+    parser.add_argument('--ocil-objective', choices=['classification', 'regression'],
+                        default='classification',
+                        help='acquisition learner objective (default: classification)')
     parser.add_argument('--ocil-prior',
                         choices=['badge', 'entropy', 'entropy-topk'], default=None,
                         help='acquisition prior (default: entropy)')
@@ -86,17 +89,21 @@ def main(argv=None):
     parser.add_argument('--ocil-selection', choices=['badge'], default='badge')
     parser.add_argument('--ocil-use-labeled-distance', type=int, choices=[0, 1], default=1)
     opts = parser.parse_args(argv)
+    if opts.alg == 'decal-no-classifier' and opts.ocil_objective != 'classification':
+        parser.error('DECAL w/o Classifier has no acquisition objective')
     saved_checkpoint = None
     saved_config = {}
     if opts.resume:
         saved_checkpoint = torch.load(opts.resume, map_location='cpu', weights_only=False)
         saved_config = saved_checkpoint.get('config', {})
     if opts.alg == 'decal-no-classifier':
-        if opts.ocil_prior not in (None, 'entropy'):
-            parser.error('DECAL w/o Classifier requires --ocil-prior entropy')
+        if opts.ocil_prior not in (None, 'entropy', 'entropy-topk'):
+            parser.error(
+                'DECAL w/o Classifier requires --ocil-prior entropy or entropy-topk'
+            )
         if opts.ocil_guidance_power not in (None, 0, 0.0):
             parser.error('DECAL w/o Classifier requires --ocil-guidance-power 0')
-        opts.ocil_prior = 'entropy'
+        opts.ocil_prior = opts.ocil_prior or 'entropy'
         opts.ocil_guidance_power = 0.0
     else:
         opts.ocil_prior = opts.ocil_prior or saved_config.get('ocil_prior', 'entropy')
@@ -107,6 +114,10 @@ def main(argv=None):
     opts.ocil_top_k = (
         opts.ocil_top_k if opts.ocil_top_k is not None
         else saved_config.get('ocil_top_k', 100)
+    )
+    opts.ocil_acquisition_version = (
+        'entropy-topk-two-stage-v1'
+        if opts.ocil_prior == 'entropy-topk' else 'standard-prior-v1'
     )
     opts.ocil_utility = 'full-batch-loo'
     opts.ocil_virtual_lr = (
@@ -165,9 +176,10 @@ def main(argv=None):
             or not math.isfinite(opts.ocil_virtual_lr)
             or opts.ocil_virtual_lr <= 0):
         parser.error('Invalid DECAL hyperparameters')
-    if (opts.alg == 'decal' and opts.ocil_prior == 'entropy-topk'
-            and opts.ocil_top_k < opts.nQuery):
-        parser.error('--ocil-top-k must be at least nQuery for the entropy-topk prior')
+    if (opts.alg in ('decal', 'decal-no-classifier')
+            and opts.ocil_prior == 'entropy-topk'
+            and opts.ocil_top_k < math.floor((1.0 - opts.ocil_exploration) * opts.nQuery)):
+        parser.error('--ocil-top-k must cover the entropy-topk exploitation quota')
     if opts.device == 'cuda' and not torch.cuda.is_available():
         parser.error('CUDA is unavailable; use --device cpu or auto')
     seed_everything(opts.seed)
@@ -297,6 +309,7 @@ def main(argv=None):
     args['ocil_hidden'] = opts.ocil_hidden
     args['ocil_replay_size'] = opts.ocil_replay_size
     args['ocil_prior'] = opts.ocil_prior
+    args['ocil_objective'] = opts.ocil_objective
     args['ocil_top_k'] = opts.ocil_top_k
     args['ocil_utility'] = opts.ocil_utility
     args['ocil_guidance_power'] = opts.ocil_guidance_power
@@ -437,6 +450,8 @@ def main(argv=None):
         acquisition_history = []
     elif opts.alg == 'decal':
         acquisition_history = []
+    elif opts.alg == 'decal-no-classifier':
+        acquisition_history = []
     if opts.resume:
         saved = saved_checkpoint
         validate_resume(saved, config, fingerprint)
@@ -469,6 +484,7 @@ def main(argv=None):
             if saved.get('strategy_state') is None:
                 raise ValueError('Resume checkpoint is missing DECAL w/o Classifier state')
             strategy_state.load_state_dict(saved['strategy_state'])
+            acquisition_history = saved.get('acquisition_history') or []
         latest_val_ce = history[-1].get('val_ce_after')
         restore_rng(saved['rng'])
         save_round(output, strategy, config, fingerprint, history, selections,
@@ -502,7 +518,7 @@ def main(argv=None):
         improvement_update_seconds = 0.0
         val_ce_before = val_ce_after = reward = None
         snapshot = trajectory = update_metrics = None
-        improvement_details = None
+        acquisition_details = None
         selected_original_indices = np.empty(0, dtype=np.int64)
         if rd > 0:
             sync_device()
@@ -518,10 +534,12 @@ def main(argv=None):
                 if improvement_state is not None:
                     update_started = time.perf_counter()
                     with acquisition_rng(opts.seed, rd * 16 + 11):
-                        improvement_details = strategy.observe(
+                        acquisition_details = strategy.observe(
                             q_idxs, torch.as_tensor(Y_pool)[q_idxs], round_index=rd
                         )
                     improvement_update_seconds = time.perf_counter() - update_started
+                elif strategy_state is not None:
+                    acquisition_details = strategy.last_query_details
                 selections.append(q_idxs.tolist())
                 strategy.update(idxs_lb)
             else:
@@ -598,14 +616,23 @@ def main(argv=None):
                             seed=opts.seed, alg=opts.alg, val_ce_before=val_ce_before,
                             val_ce_after=val_ce_after, reward=reward, feature_seconds=feature_seconds,
                             sampling_seconds=sampling_seconds, policy_update_seconds=policy_update_seconds))
-        if improvement_state is not None:
-            history[-1]['improvement_update_seconds'] = improvement_update_seconds
-            if improvement_details is not None:
-                for key in (
-                        'utility_mean', 'utility_std', 'positive_utility_fraction',
-                        'pre_update_auroc', 'classifier_score_mean',
-                        'classifier_score_std', 'contribution_seconds'):
-                    history[-1][f'ocil_{key}'] = improvement_details[key]
+        if acquisition_details is not None:
+            if improvement_state is not None:
+                history[-1]['improvement_update_seconds'] = improvement_update_seconds
+            for key in (
+                    'candidate_pool_size', 'exploitation_count', 'exploration_count',
+                    'selected_entropy_mean', 'utility_mean', 'utility_std',
+                    'raw_utility_mean', 'raw_utility_std',
+                    'exploitation_utility_mean', 'exploration_utility_mean',
+                    'positive_utility_fraction', 'pre_update_auroc',
+                    'classifier_score_mean', 'classifier_score_std',
+                    'guidance_score_mean', 'guidance_score_std',
+                    'predicted_utility_mean', 'predicted_utility_std',
+                    'pre_update_spearman', 'pre_update_pearson',
+                    'pre_update_mae', 'pre_update_mse',
+                    'regression_training_loss', 'regression_update_skipped',
+                    'regression_skipped_update_fraction', 'contribution_seconds'):
+                history[-1][f'ocil_{key}'] = acquisition_details.get(key)
         if policy is not None and rd > 0:
             metrics = dict(reward=reward, baseline_before=policy.baseline, baseline_after=policy.baseline,
                            advantage=None, trajectory_log_probability=(float(trajectory.log_probs.sum())
@@ -616,11 +643,11 @@ def main(argv=None):
                                             **metrics, feature_seconds=feature_seconds,
                                             sampling_seconds=sampling_seconds,
                                             policy_update_seconds=policy_update_seconds))
-        if improvement_state is not None and improvement_details is not None:
-            acquisition_history.append({
-                **improvement_details,
-                'improvement_update_seconds': improvement_update_seconds,
-            })
+        if acquisition_details is not None:
+            entry = dict(acquisition_details)
+            if improvement_state is not None:
+                entry['improvement_update_seconds'] = improvement_update_seconds
+            acquisition_history.append(entry)
         # Release snapshots/graphs; checkpoints contain no pool feature tensors.
         snapshot = trajectory = None
         save_round(output, strategy, config, fingerprint, history, selections,

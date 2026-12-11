@@ -10,7 +10,7 @@
 | Nguyễn Quý Trung | 202416756 |
 
 ## Giới thiệu thuật toán
-DECAL là thuật toán học chủ động theo lô (batch active learning), kết hợp predictive entropy với một mạng phân loại phụ được học online để lựa chọn các mẫu có khả năng cải thiện mô hình. Với batch mới $A$ và tập train đã gán nhãn trước round đó $R$, utility của từng mẫu $i \in A$ là $u_i = CE_R(W'_{A\setminus\{i\}}) - CE_R(W'_A)$. Mỗi $W'$ là một bước SGD ảo trên tầng tuyến tính cuối, lần lượt dùng toàn bộ batch hoặc toàn bộ batch bỏ mẫu $i$; đánh giá trên toàn bộ $R$, không chia batch mới thành hai nửa ngẫu nhiên. Các utility dương được gán nhãn 1, các utility còn lại gán nhãn 0 để huấn luyện mạng phụ bằng binary cross-entropy. Xác suất cải thiện dự đoán bởi mạng này điều chỉnh phân phối entropy ở round tiếp theo mà không huấn luyện lại task classifier để tính utility.
+DECAL là thuật toán học chủ động theo lô (batch active learning), kết hợp predictive entropy với một mạng phụ được học online để lựa chọn các mẫu có khả năng cải thiện mô hình. Với batch mới $A$ và tập train đã gán nhãn trước round đó $R$, utility của từng mẫu $i \in A$ là $u_i = CE_R(W'_{A\setminus\{i\}}) - CE_R(W'_A)$. Mỗi $W'$ là một bước SGD ảo trên tầng tuyến tính cuối, lần lượt dùng toàn bộ batch hoặc toàn bộ batch bỏ mẫu $i$; đánh giá trên toàn bộ $R$, không chia batch mới thành hai nửa ngẫu nhiên. Mặc định, utility dương được gán nhãn 1, utility còn lại gán nhãn 0 và mạng phụ được huấn luyện bằng binary cross-entropy. Có thể chọn `--ocil-objective regression` để hồi quy utility đã chuẩn hóa theo batch bằng Huber loss; cách tính utility và mạng task classifier không đổi.
 
 ## 1. Cài đặt
 Yêu cầu Python 3.10 trở lên, PyTorch và torchvision tương thích.
@@ -36,10 +36,65 @@ python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --
 
 ### DECAL với entropy top-k
 
-`--ocil-prior entropy-topk` giới hạn candidate vào 100 mẫu có entropy cao nhất. Trong warm-up, lấy mẫu theo entropy trong nhóm này; sau warm-up, lấy mẫu không hoàn lại theo xác suất `C(x, D_r)` của classifier trong nhóm đó. Chế độ này dùng trực tiếp xác suất classifier, không áp dụng `--ocil-floor`, `--ocil-guidance-power` hoặc `--ocil-exploration`.
+Trong 3 warm-up rounds, DECAL lấy mẫu stochastic theo entropy trên toàn bộ unlabeled pool. Sau warm-up, `--ocil-prior entropy-topk` lấy Top-K theo entropy, chọn `floor((1 - exploration) * batch_size)` điểm có classifier score cao nhất trong Top-K, rồi lấy phần còn lại theo entropy trên toàn bộ pool chưa chọn. Với batch 20 và exploration 0.1, mỗi vòng chọn 18 điểm theo classifier và 2 điểm entropy. Nhánh này không áp dụng probability floor hoặc guidance power.
 
 ```
-python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-prior entropy-topk --ocil-top-k 100 --ocil-target sign --ocil-virtual-lr 0.01 --device auto --output results/decal_mnist_entropy_topk
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-warmup-rounds 3 --ocil-prior entropy-topk --ocil-top-k 100 --ocil-exploration 0.1 --ocil-target sign --ocil-virtual-lr 0.01 --device auto --output results/mnist_decal_entropy_top100_two_stage
+```
+
+### Entropy Top-100 w/o Classifier
+
+Variant này dùng cùng warm-up, candidate Top-K và entropy exploration; thay 18 điểm exploitation bằng uniform random sampling không hoàn lại trong Top-K. Không khởi tạo classifier acquisition hay tính utility.
+
+```
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal-no-classifier --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-warmup-rounds 3 --ocil-prior entropy-topk --ocil-top-k 100 --ocil-exploration 0.1 --ocil-guidance-power 0 --device auto --output results/mnist_decal_entropy_top100_no_classifier
+```
+
+### Entropy Top-500
+
+```
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-warmup-rounds 3 --ocil-prior entropy-topk --ocil-top-k 500 --ocil-exploration 0.1 --ocil-target sign --ocil-virtual-lr 0.01 --device auto --output results/mnist_decal_entropy_top500_two_stage
+```
+
+### So sánh classification và regression
+
+`classification` là mặc định và giữ nguyên BCE/sigmoid cùng target `sign` hoặc `median`. Với `regression`, mỗi queried batch được chuẩn hóa bằng `(utility - mean) / (std + 1e-8)` rồi học bằng Huber loss (`delta=1`). Regression lưu cả utility thô và target chuẩn hóa trong replay; batch có utility standard deviation nhỏ hơn `1e-8` không được đưa vào replay và không cập nhật mạng. Với entropy và BADGE, sigmoid của output regression được dùng làm guidance; với entropy-topk, candidate được xếp hạng trực tiếp bằng output regression.
+
+Các lệnh sau chạy đủ ba seed, cùng cấu hình MNIST (100 nhãn ban đầu, batch 20, budget 500, pool 10.000, tối đa 50 epoch). Mỗi objective/prior có output directory riêng:
+
+**Stochastic entropy**
+
+```
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-objective classification --ocil-hidden 32 --ocil-lr 0.001 --ocil-epochs 10 --ocil-replay-size 2048 --ocil-minibatch 64 --ocil-warmup-rounds 3 --ocil-prior entropy --ocil-guidance-power 1 --ocil-virtual-lr 0.01 --ocil-target sign --ocil-floor 0.2 --ocil-exploration 0.1 --ocil-selection badge --ocil-use-labeled-distance 1 --device auto --output results/mnist_decal_entropy_classification
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-objective regression --ocil-hidden 32 --ocil-lr 0.001 --ocil-epochs 10 --ocil-replay-size 2048 --ocil-minibatch 64 --ocil-warmup-rounds 3 --ocil-prior entropy --ocil-guidance-power 1 --ocil-virtual-lr 0.01 --ocil-target sign --ocil-floor 0.2 --ocil-exploration 0.1 --ocil-selection badge --ocil-use-labeled-distance 1 --device auto --output results/mnist_decal_entropy_regression
+```
+
+**BADGE**
+
+```
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-objective classification --ocil-hidden 32 --ocil-lr 0.001 --ocil-epochs 10 --ocil-replay-size 2048 --ocil-minibatch 64 --ocil-warmup-rounds 3 --ocil-prior badge --ocil-guidance-power 1 --ocil-virtual-lr 0.01 --ocil-target sign --ocil-floor 0.2 --ocil-exploration 0.1 --ocil-selection badge --ocil-use-labeled-distance 1 --device auto --output results/mnist_decal_badge_classification
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-objective regression --ocil-hidden 32 --ocil-lr 0.001 --ocil-epochs 10 --ocil-replay-size 2048 --ocil-minibatch 64 --ocil-warmup-rounds 3 --ocil-prior badge --ocil-guidance-power 1 --ocil-virtual-lr 0.01 --ocil-target sign --ocil-floor 0.2 --ocil-exploration 0.1 --ocil-selection badge --ocil-use-labeled-distance 1 --device auto --output results/mnist_decal_badge_regression
+```
+
+**Entropy Top-100**
+
+```
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-objective classification --ocil-hidden 32 --ocil-lr 0.001 --ocil-epochs 10 --ocil-replay-size 2048 --ocil-minibatch 64 --ocil-warmup-rounds 3 --ocil-prior entropy-topk --ocil-top-k 100 --ocil-virtual-lr 0.01 --ocil-target sign --ocil-exploration 0.1 --ocil-selection badge --ocil-use-labeled-distance 1 --device auto --output results/mnist_decal_entropy_top100_classification
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-objective regression --ocil-hidden 32 --ocil-lr 0.001 --ocil-epochs 10 --ocil-replay-size 2048 --ocil-minibatch 64 --ocil-warmup-rounds 3 --ocil-prior entropy-topk --ocil-top-k 100 --ocil-virtual-lr 0.01 --ocil-target sign --ocil-exploration 0.1 --ocil-selection badge --ocil-use-labeled-distance 1 --device auto --output results/mnist_decal_entropy_top100_regression
+```
+
+**Entropy Top-500**
+
+```
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-objective classification --ocil-hidden 32 --ocil-lr 0.001 --ocil-epochs 10 --ocil-replay-size 2048 --ocil-minibatch 64 --ocil-warmup-rounds 3 --ocil-prior entropy-topk --ocil-top-k 500 --ocil-virtual-lr 0.01 --ocil-target sign --ocil-exploration 0.1 --ocil-selection badge --ocil-use-labeled-distance 1 --device auto --output results/mnist_decal_entropy_top500_classification
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-objective regression --ocil-hidden 32 --ocil-lr 0.001 --ocil-epochs 10 --ocil-replay-size 2048 --ocil-minibatch 64 --ocil-warmup-rounds 3 --ocil-prior entropy-topk --ocil-top-k 500 --ocil-virtual-lr 0.01 --ocil-target sign --ocil-exploration 0.1 --ocil-selection badge --ocil-use-labeled-distance 1 --device auto --output results/mnist_decal_entropy_top500_regression
+```
+
+**CIFAR-10, stochastic entropy**
+
+```
+python scripts/run_experiments.py --data CIFAR10 --model resnet --algorithms decal --seeds 0 1 2 --nStart 200 --nQuery 50 --nEnd 1000 --trunc 10000 --aug 1 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-objective classification --ocil-hidden 32 --ocil-lr 0.001 --ocil-epochs 10 --ocil-replay-size 2048 --ocil-minibatch 64 --ocil-warmup-rounds 3 --ocil-prior entropy --ocil-guidance-power 1 --ocil-virtual-lr 0.01 --ocil-target sign --ocil-floor 0.2 --ocil-exploration 0.1 --ocil-selection badge --ocil-use-labeled-distance 1 --device auto --output results/cifar10_decal_entropy_classification
+python scripts/run_experiments.py --data CIFAR10 --model resnet --algorithms decal --seeds 0 1 2 --nStart 200 --nQuery 50 --nEnd 1000 --trunc 10000 --aug 1 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-objective regression --ocil-hidden 32 --ocil-lr 0.001 --ocil-epochs 10 --ocil-replay-size 2048 --ocil-minibatch 64 --ocil-warmup-rounds 3 --ocil-prior entropy --ocil-guidance-power 1 --ocil-virtual-lr 0.01 --ocil-target sign --ocil-floor 0.2 --ocil-exploration 0.1 --ocil-selection badge --ocil-use-labeled-distance 1 --device auto --output results/cifar10_decal_entropy_regression
 ```
 
 ### CIFAR-10
@@ -71,6 +126,6 @@ python scripts/run_experiments.py --data CIFAR10 --model resnet --algorithms dec
 Kết quả mỗi lần chạy được lưu trong thư mục `results/`, bao gồm:
 
 - `metrics.csv`: độ chính xác, ngân sách nhãn và thời gian tính toán theo từng vòng.
-- `acquisition_history.json`: thống kê đóng góp và quá trình học của mạng phân loại phụ đối với DECAL chuẩn (ablation không tạo file này).
-- `config.json`: cấu hình thực nghiệm.
-- `checkpoint.pt`: trạng thái mô hình để tiếp tục thực nghiệm.
+- `acquisition_history.json`: thống kê candidate pool, số mẫu exploitation/exploration, entropy, classifier scores và utility. Với regression, file có các metric pre-update Spearman/Pearson/AUROC, MAE/MSE trên target chuẩn hóa, thống kê utility/output/guidance và training loss; correlation hoặc AUROC không xác định được ghi là `null`. Các trường classifier/utility để trống trong ablation w/o Classifier.
+- `config.json`: cấu hình thực nghiệm, bao gồm objective để tách nhóm classification và regression khi vẽ biểu đồ.
+- `checkpoint.pt`: trạng thái mô hình, replay buffer và optimizer để tiếp tục thực nghiệm; resume từ checkpoint có objective khác sẽ bị từ chối.

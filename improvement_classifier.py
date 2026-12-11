@@ -22,6 +22,16 @@ def improvement_targets_from_utilities(utilities, mode='median'):
     return (utilities > threshold).to(dtype=torch.float32)
 
 
+def standardize_regression_utilities(utilities):
+    if utilities.ndim != 1:
+        raise ValueError('Expected a one-dimensional utility vector')
+    if not torch.isfinite(utilities).all():
+        raise FloatingPointError('Non-finite improvement utilities')
+    standard_deviation = utilities.std(unbiased=False)
+    standardized = (utilities - utilities.mean()) / (standard_deviation + 1e-8)
+    return standardized, standard_deviation
+
+
 class ImprovementClassifier(nn.Module):
     def __init__(self, input_dim, hidden=32):
         super().__init__()
@@ -168,8 +178,6 @@ class ImprovementReplayBuffer:
             raise ValueError('Replay feature and target batch sizes differ')
         if not torch.isfinite(features).all() or not torch.isfinite(targets).all() or not torch.isfinite(utilities).all():
             raise FloatingPointError('Replay entries must be finite')
-        if ((targets != 0) & (targets != 1)).any():
-            raise ValueError('Replay targets must be binary')
         for feature, target, utility in zip(features, targets, utilities):
             self.entries.append({
                 'features': feature.detach().cpu().float().clone(),

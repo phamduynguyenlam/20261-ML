@@ -5,6 +5,7 @@ import time
 import numpy as np
 import torch
 from torch.nn import functional as F
+from scipy.stats import pearsonr, spearmanr
 from sklearn.metrics import roc_auc_score
 
 from improvement_classifier import (
@@ -12,6 +13,7 @@ from improvement_classifier import (
     ImprovementReplayBuffer,
     compute_full_batch_loo_utilities,
     improvement_targets_from_utilities,
+    standardize_regression_utilities,
 )
 from .badge_sampling import distance
 from .strategy import Strategy
@@ -24,6 +26,9 @@ class ConditionalImprovementStrategy(Strategy):
         super().__init__(X, Y, idxs_lb, net, handler, args)
         self.prior = args.get('ocil_prior', 'entropy')
         self.top_k = args.get('ocil_top_k', 100)
+        self.objective = args.get('ocil_objective', 'classification')
+        if self.objective not in ('classification', 'regression'):
+            raise ValueError(f'Unsupported DECAL objective: {self.objective}')
         self.utility_mode = 'full-batch-loo'
         self.target_mode = args.get('ocil_target', 'sign')
         self.warmup_rounds = args['ocil_warmup_rounds']
@@ -45,6 +50,8 @@ class ConditionalImprovementStrategy(Strategy):
         self.replay = ImprovementReplayBuffer(args['ocil_replay_size'])
         self.completed_rounds = 0
         self.update_count = 0
+        self.regression_round_count = 0
+        self.regression_skipped_rounds = 0
         self.pending_snapshot = None
 
     @torch.no_grad()
@@ -162,28 +169,55 @@ class ConditionalImprovementStrategy(Strategy):
             return int(np.random.choice(available, p=sampling_probabilities))
 
         if self.prior == 'entropy-topk':
+            if not guided:
+                selected = []
+                available_mask = np.ones(len(probabilities), dtype=bool)
+                for _ in range(n):
+                    available = np.flatnonzero(available_mask)
+                    chosen = draw(available, entropy[available])
+                    selected.append(chosen)
+                    available_mask[chosen] = False
+                roles = np.full(n, 'exploration', dtype='<U12')
+                return np.asarray(selected, dtype=np.int64), {
+                    'candidate_pool_size': len(probabilities),
+                    'selection_roles': roles,
+                }
+
             pool_size = min(self.top_k, len(entropy))
-            if n > pool_size:
-                raise ValueError('DECAL entropy-topk candidate pool is smaller than the query size')
+            exploitation_count = math.floor((1.0 - self.exploration) * n)
+            if exploitation_count > pool_size:
+                raise ValueError(
+                    'DECAL entropy-topk candidate pool is smaller than the exploitation quota'
+                )
             candidates = np.argsort(-entropy, kind='stable')[:pool_size]
-            selected = []
+            exploitation = candidates[
+                np.argsort(-scores[candidates], kind='stable')[:exploitation_count]
+            ]
+            selected = exploitation.tolist()
+            roles = ['exploitation'] * exploitation_count
             available_mask = np.ones(len(entropy), dtype=bool)
-            for _ in range(n):
-                available = candidates[available_mask[candidates]]
-                weights = scores[available] if guided else entropy[available]
-                if (not np.isfinite(weights).all() or np.any(weights < 0)):
-                    raise FloatingPointError('Invalid DECAL entropy-topk sampling weights')
+            available_mask[exploitation] = False
+            exploration_count = n - exploitation_count
+            for _ in range(exploration_count):
+                available = np.flatnonzero(available_mask)
+                weights = entropy[available]
+                if not np.isfinite(weights).all() or np.any(weights < 0):
+                    raise FloatingPointError('Invalid DECAL entropy exploration weights')
                 total = float(weights.sum())
                 if not np.isfinite(total):
-                    raise FloatingPointError('Invalid DECAL entropy-topk weight total')
-                probabilities_for_sampling = (
+                    raise FloatingPointError('Invalid DECAL entropy exploration weight total')
+                sampling_probabilities = (
                     np.full(len(available), 1.0 / len(available))
                     if total <= 0 else weights / total
                 )
-                chosen = int(np.random.choice(available, p=probabilities_for_sampling))
+                chosen = int(np.random.choice(available, p=sampling_probabilities))
                 selected.append(chosen)
+                roles.append('exploration')
                 available_mask[chosen] = False
-            return np.asarray(selected, dtype=np.int64)
+            return np.asarray(selected, dtype=np.int64), {
+                'candidate_pool_size': pool_size,
+                'selection_roles': np.asarray(roles, dtype='<U12'),
+            }
 
         if self.prior == 'entropy':
             selected = []
@@ -193,7 +227,10 @@ class ConditionalImprovementStrategy(Strategy):
                 chosen = draw(available, entropy[available])
                 selected.append(chosen)
                 available_mask[chosen] = False
-            return np.asarray(selected, dtype=np.int64)
+            return np.asarray(selected, dtype=np.int64), {
+                'candidate_pool_size': len(probabilities),
+                'selection_roles': None,
+            }
 
         residual = probabilities.copy()
         predicted = residual.argmax(axis=1)
@@ -224,7 +261,27 @@ class ConditionalImprovementStrategy(Strategy):
             selected.append(chosen)
             centers.append(((residual[chosen], residual_norm[chosen]),
                             (embeddings[chosen], embedding_norm[chosen])))
-        return np.asarray(selected, dtype=np.int64)
+        return np.asarray(selected, dtype=np.int64), {
+            'candidate_pool_size': len(probabilities),
+            'selection_roles': None,
+        }
+
+    def _scores_from_outputs(self, outputs):
+        guidance_scores = outputs.sigmoid()
+        selection_scores = (
+            outputs
+            if self.objective == 'regression' and self.prior == 'entropy-topk'
+            else guidance_scores
+        )
+        return selection_scores, guidance_scores
+
+    @staticmethod
+    def _correlation(function, predictions, observations):
+        if (len(predictions) < 2 or np.std(predictions) == 0
+                or np.std(observations) == 0):
+            return None
+        value = function(predictions, observations).statistic
+        return float(value) if np.isfinite(value) else None
 
     @torch.no_grad()
     def query(self, n):
@@ -238,15 +295,18 @@ class ConditionalImprovementStrategy(Strategy):
          )
         guided = (self.completed_rounds >= self.warmup_rounds
                   and self.update_count > 0)
-        predicted_scores = self.improvement_classifier.predict(
+        predicted_outputs = self.improvement_classifier(
             features.to(self.device)
-        ).detach().cpu().numpy().astype(np.float64)
-        if not np.isfinite(predicted_scores).all():
-            raise FloatingPointError('Non-finite DECAL improvement probabilities')
-        scores = predicted_scores if guided else np.zeros(len(indices), dtype=np.float64)
+        ).detach()
+        if not torch.isfinite(predicted_outputs).all():
+            raise FloatingPointError('Non-finite DECAL acquisition outputs')
+        selection_scores, guidance_scores = self._scores_from_outputs(predicted_outputs)
+        selection_scores = selection_scores.cpu().numpy().astype(np.float64)
+        guidance_scores = guidance_scores.cpu().numpy().astype(np.float64)
+        scores = selection_scores if guided else np.zeros(len(indices), dtype=np.float64)
         entropy = -torch.special.xlogy(probabilities, probabilities).sum(1)
 
-        selected_offsets = self._select_with_prior(
+        selected_offsets, selection_details = self._select_with_prior(
             probabilities.numpy(), embeddings.numpy(),
             entropy.detach().cpu().numpy().astype(np.float64),
             scores, n, guided,
@@ -258,8 +318,19 @@ class ConditionalImprovementStrategy(Strategy):
             'probabilities': probabilities[selected_offsets].detach().clone(),
             'features': features[selected_offsets].detach().clone(),
             'classifier_scores': torch.as_tensor(
-                predicted_scores[selected_offsets], dtype=torch.float32
+                guidance_scores[selected_offsets], dtype=torch.float32
             ),
+            'guidance_scores': torch.as_tensor(
+                guidance_scores[selected_offsets], dtype=torch.float32
+            ),
+            'predicted_utilities': (
+                predicted_outputs[selected_offsets].detach().clone()
+                if self.objective == 'regression' else None
+            ),
+            'selected_entropy_mean': float(
+                entropy[selected_offsets].mean().detach().cpu()
+            ),
+            **selection_details,
             'reference_embeddings': reference_embeddings.detach().clone(),
             'reference_probabilities': reference_probabilities.detach().clone(),
             'reference_labels': reference_labels.detach().clone(),
@@ -277,9 +348,14 @@ class ConditionalImprovementStrategy(Strategy):
             for start in range(0, len(order), self.minibatch):
                 batch_indices = order[start:start + self.minibatch]
                 logits = self.improvement_classifier(features[batch_indices])
-                loss = F.binary_cross_entropy_with_logits(
-                    logits, targets[batch_indices]
-                )
+                if self.objective == 'regression':
+                    loss = F.huber_loss(
+                        logits, targets[batch_indices], delta=1.0
+                    )
+                else:
+                    loss = F.binary_cross_entropy_with_logits(
+                        logits, targets[batch_indices]
+                    )
                 if not torch.isfinite(loss):
                     raise FloatingPointError('Non-finite DECAL classifier loss')
                 self.optimizer.zero_grad()
@@ -309,9 +385,17 @@ class ConditionalImprovementStrategy(Strategy):
             self.pending_snapshot['reference_labels'],
             learning_rate=self.virtual_learning_rate,
         )
-        targets = improvement_targets_from_utilities(
-            utilities, mode=self.target_mode
-        )
+        standardized_utilities = None
+        utility_standard_deviation = utilities.std(unbiased=False)
+        if self.objective == 'regression':
+            standardized_utilities, utility_standard_deviation = (
+                standardize_regression_utilities(utilities)
+            )
+            targets = standardized_utilities
+        else:
+            targets = improvement_targets_from_utilities(
+                utilities, mode=self.target_mode
+            )
         contribution_seconds = time.perf_counter() - contribution_started
         classifier_scores = self.pending_snapshot['classifier_scores']
         details = {
@@ -321,8 +405,39 @@ class ConditionalImprovementStrategy(Strategy):
             'utility_mode': self.utility_mode,
             'target_mode': self.target_mode,
             'reference_size': len(self.pending_snapshot['reference_labels']),
+            'candidate_pool_size': self.pending_snapshot['candidate_pool_size'],
+            'exploitation_count': (
+                int(np.count_nonzero(
+                    self.pending_snapshot['selection_roles'] == 'exploitation'
+                )) if self.pending_snapshot['selection_roles'] is not None else None
+            ),
+            'exploration_count': (
+                int(np.count_nonzero(
+                    self.pending_snapshot['selection_roles'] == 'exploration'
+                )) if self.pending_snapshot['selection_roles'] is not None else None
+            ),
+            'selected_entropy_mean': self.pending_snapshot['selected_entropy_mean'],
             'utility_mean': None,
             'utility_std': None,
+            'raw_utility_mean': None,
+            'raw_utility_std': None,
+            'predicted_utility_mean': None,
+            'predicted_utility_std': None,
+            'guidance_score_mean': float(
+                self.pending_snapshot['guidance_scores'].mean()
+            ),
+            'guidance_score_std': float(
+                self.pending_snapshot['guidance_scores'].std(unbiased=False)
+            ),
+            'exploitation_utility_mean': None,
+            'exploration_utility_mean': None,
+            'pre_update_spearman': None,
+            'pre_update_pearson': None,
+            'pre_update_mae': None,
+            'pre_update_mse': None,
+            'regression_training_loss': None,
+            'regression_update_skipped': None,
+            'regression_skipped_update_fraction': None,
             'positive_utility_fraction': None,
             'positive_fraction': None,
             'pre_update_auroc': None,
@@ -334,22 +449,77 @@ class ConditionalImprovementStrategy(Strategy):
         }
         if utilities is not None:
             details['utility_mean'] = float(utilities.mean())
-            details['utility_std'] = float(utilities.std(unbiased=False))
+            details['utility_std'] = float(utility_standard_deviation)
+            details['raw_utility_mean'] = float(utilities.mean())
+            details['raw_utility_std'] = float(utility_standard_deviation)
+            selection_roles = self.pending_snapshot['selection_roles']
+            if selection_roles is not None:
+                for role, key in (
+                        ('exploitation', 'exploitation_utility_mean'),
+                        ('exploration', 'exploration_utility_mean')):
+                    role_mask = torch.as_tensor(
+                        selection_roles == role, dtype=torch.bool,
+                        device=utilities.device,
+                    )
+                    if role_mask.any():
+                        details[key] = float(utilities[role_mask].mean())
             details['positive_utility_fraction'] = float((utilities > 0).float().mean())
-            details['positive_fraction'] = float(targets.mean())
-            if torch.unique(targets).numel() == 2:
+            details['positive_fraction'] = (
+                float((utilities > 0).float().mean())
+                if self.objective == 'regression' else float(targets.mean())
+            )
+            if self.objective == 'regression':
+                self.regression_round_count += 1
+                predictions = self.pending_snapshot['predicted_utilities'].detach().cpu().numpy()
+                observations = utilities.detach().cpu().numpy()
+                standardized = standardized_utilities.detach().cpu().numpy()
+                sign_targets = (observations > 0).astype(np.int64)
+                details['predicted_utility_mean'] = float(predictions.mean())
+                details['predicted_utility_std'] = float(predictions.std())
+                details['pre_update_spearman'] = self._correlation(
+                    spearmanr, predictions, observations
+                )
+                details['pre_update_pearson'] = self._correlation(
+                    pearsonr, predictions, observations
+                )
+                details['pre_update_mae'] = float(
+                    np.mean(np.abs(predictions - standardized))
+                )
+                details['pre_update_mse'] = float(
+                    np.mean(np.square(predictions - standardized))
+                )
+                if np.unique(sign_targets).size == 2:
+                    details['pre_update_auroc'] = float(roc_auc_score(
+                        sign_targets, predictions
+                    ))
+                degenerate = float(utility_standard_deviation) < 1e-8
+                details['regression_update_skipped'] = degenerate
+                if degenerate:
+                    self.regression_skipped_rounds += 1
+                details['regression_skipped_update_fraction'] = (
+                    self.regression_skipped_rounds / self.regression_round_count
+                )
+            elif torch.unique(targets).numel() == 2:
                 pre_update_scores = self.improvement_classifier.predict(
                     self.pending_snapshot['features'].to(self.device)
                 ).detach().cpu().numpy()
                 details['pre_update_auroc'] = float(roc_auc_score(
                     targets.detach().cpu().numpy(), pre_update_scores
                 ))
-            if not torch.equal(utilities, utilities[0].expand_as(utilities)):
+            should_train = (
+                not (self.objective == 'regression'
+                     and float(utility_standard_deviation) < 1e-8)
+                and (self.objective == 'regression'
+                     or not torch.equal(utilities, utilities[0].expand_as(utilities)))
+            )
+            if should_train:
                 self.replay.add(
                     self.pending_snapshot['features'], targets, utilities,
                     details['round'],
                 )
                 details['classifier_loss'] = self.update_improvement_classifier()
+                if self.objective == 'regression':
+                    details['regression_training_loss'] = details['classifier_loss']
                 details['training_skipped'] = False
         self.pending_snapshot = None
         self.completed_rounds += 1
@@ -366,6 +536,8 @@ class ConditionalImprovementStrategy(Strategy):
             'replay': self.replay.state_dict(),
             'completed_rounds': self.completed_rounds,
             'update_count': self.update_count,
+            'regression_round_count': self.regression_round_count,
+            'regression_skipped_rounds': self.regression_skipped_rounds,
         }
 
     def load_state_dict(self, state):
@@ -376,6 +548,11 @@ class ConditionalImprovementStrategy(Strategy):
         self.replay.load_state_dict(state['replay'])
         self.completed_rounds = int(state['completed_rounds'])
         self.update_count = int(state['update_count'])
-        if self.completed_rounds < 0 or self.update_count < 0:
+        self.regression_round_count = int(state.get('regression_round_count', 0))
+        self.regression_skipped_rounds = int(state.get('regression_skipped_rounds', 0))
+        if (self.completed_rounds < 0 or self.update_count < 0
+                or self.regression_round_count < 0
+                or self.regression_skipped_rounds < 0
+                or self.regression_skipped_rounds > self.regression_round_count):
             raise ValueError('Invalid DECAL checkpoint counters')
         self.pending_snapshot = None
