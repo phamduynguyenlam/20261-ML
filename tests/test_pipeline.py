@@ -320,6 +320,7 @@ class PipelineTests(unittest.TestCase):
         )
         self.assertEqual(full['config']['alg'], 'decal')
         self.assertEqual(full['config']['ocil_prior'], 'entropy')
+        self.assertEqual(full['config']['ocil_top_k'], 100)
         self.assertEqual(full['config']['ocil_utility'], 'full-batch-loo')
         self.assertEqual(full['config']['ocil_target'], 'sign')
         self.assertEqual(first['improvement_state']['completed_rounds'], 1)
@@ -453,6 +454,15 @@ class PipelineTests(unittest.TestCase):
         )
         self.assertEqual(baseline['selections'][1], warmup['selections'][1])
 
+    def test_decal_entropy_topk_prior_runs_and_is_checkpointed(self):
+        result, _ = self.execute(
+            'decal-entropy-topk', 'decal',
+            ['--nEnd', '14', '--rounds', '1', '--ocil-prior', 'entropy-topk',
+             '--ocil-top-k', '4'],
+        )
+        self.assertEqual(result['config']['ocil_prior'], 'entropy-topk')
+        self.assertEqual(result['config']['ocil_top_k'], 4)
+
     def test_runner_forwards_cifar_augmentation(self):
         from scripts import run_experiments
 
@@ -471,14 +481,15 @@ class PipelineTests(unittest.TestCase):
 
         with patch('sys.argv', [
             'run_experiments.py', '--algorithms', 'decal', '--seeds', '0',
-            '--ocil-prior', 'entropy',
+            '--ocil-prior', 'entropy-topk', '--ocil-top-k', '100',
             '--ocil-guidance-power', '2', '--ocil-virtual-lr', '0.03',
             '--ocil-target', 'median',
         ]), patch.object(run_experiments.subprocess, 'run') as subprocess_run:
             run_experiments.main()
         command = subprocess_run.call_args.args[0]
         for flag, value in (
-                ('--ocil-prior', 'entropy'),
+                ('--ocil-prior', 'entropy-topk'),
+                ('--ocil-top-k', '100'),
                 ('--ocil-guidance-power', '2.0'),
                 ('--ocil-virtual-lr', '0.03'),
                 ('--ocil-target', 'median')):

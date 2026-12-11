@@ -70,8 +70,11 @@ def main(argv=None):
     parser.add_argument('--ocil-replay-size', type=int, default=2048)
     parser.add_argument('--ocil-minibatch', type=int, default=64)
     parser.add_argument('--ocil-warmup-rounds', type=int, default=3)
-    parser.add_argument('--ocil-prior', choices=['badge', 'entropy'], default=None,
+    parser.add_argument('--ocil-prior',
+                        choices=['badge', 'entropy', 'entropy-topk'], default=None,
                         help='acquisition prior (default: entropy)')
+    parser.add_argument('--ocil-top-k', type=int, default=None,
+                        help='candidate count for the entropy-topk prior (default: 100)')
     parser.add_argument('--ocil-guidance-power', type=float, default=None,
                         help='power applied to classifier guidance (default: 1.0)')
     parser.add_argument('--ocil-virtual-lr', type=float, default=None,
@@ -101,6 +104,10 @@ def main(argv=None):
             opts.ocil_guidance_power if opts.ocil_guidance_power is not None
             else saved_config.get('ocil_guidance_power', 1.0)
         )
+    opts.ocil_top_k = (
+        opts.ocil_top_k if opts.ocil_top_k is not None
+        else saved_config.get('ocil_top_k', 100)
+    )
     opts.ocil_utility = 'full-batch-loo'
     opts.ocil_virtual_lr = (
         opts.ocil_virtual_lr if opts.ocil_virtual_lr is not None
@@ -148,6 +155,7 @@ def main(argv=None):
         parser.error('Invalid acquisition hidden/lr/temperature/baseline-decay')
     if (opts.ocil_hidden < 1 or opts.ocil_epochs < 1 or opts.ocil_replay_size < 1
             or opts.ocil_minibatch < 1 or opts.ocil_warmup_rounds < 0
+            or opts.ocil_top_k < 1
             or not math.isfinite(opts.ocil_lr) or opts.ocil_lr <= 0
             or not math.isfinite(opts.ocil_floor) or not 0 <= opts.ocil_floor <= 1
             or not math.isfinite(opts.ocil_exploration)
@@ -157,6 +165,9 @@ def main(argv=None):
             or not math.isfinite(opts.ocil_virtual_lr)
             or opts.ocil_virtual_lr <= 0):
         parser.error('Invalid DECAL hyperparameters')
+    if (opts.alg == 'decal' and opts.ocil_prior == 'entropy-topk'
+            and opts.ocil_top_k < opts.nQuery):
+        parser.error('--ocil-top-k must be at least nQuery for the entropy-topk prior')
     if opts.device == 'cuda' and not torch.cuda.is_available():
         parser.error('CUDA is unavailable; use --device cpu or auto')
     seed_everything(opts.seed)
@@ -286,6 +297,7 @@ def main(argv=None):
     args['ocil_hidden'] = opts.ocil_hidden
     args['ocil_replay_size'] = opts.ocil_replay_size
     args['ocil_prior'] = opts.ocil_prior
+    args['ocil_top_k'] = opts.ocil_top_k
     args['ocil_utility'] = opts.ocil_utility
     args['ocil_guidance_power'] = opts.ocil_guidance_power
     args['ocil_virtual_lr'] = opts.ocil_virtual_lr

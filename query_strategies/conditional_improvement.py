@@ -23,6 +23,7 @@ class ConditionalImprovementStrategy(Strategy):
     def __init__(self, X, Y, idxs_lb, net, handler, args):
         super().__init__(X, Y, idxs_lb, net, handler, args)
         self.prior = args.get('ocil_prior', 'entropy')
+        self.top_k = args.get('ocil_top_k', 100)
         self.utility_mode = 'full-batch-loo'
         self.target_mode = args.get('ocil_target', 'sign')
         self.warmup_rounds = args['ocil_warmup_rounds']
@@ -159,6 +160,30 @@ class ConditionalImprovementStrategy(Strategy):
                     + self.exploration / len(available)
                 )
             return int(np.random.choice(available, p=sampling_probabilities))
+
+        if self.prior == 'entropy-topk':
+            pool_size = min(self.top_k, len(entropy))
+            if n > pool_size:
+                raise ValueError('DECAL entropy-topk candidate pool is smaller than the query size')
+            candidates = np.argsort(-entropy, kind='stable')[:pool_size]
+            selected = []
+            available_mask = np.ones(len(entropy), dtype=bool)
+            for _ in range(n):
+                available = candidates[available_mask[candidates]]
+                weights = scores[available] if guided else entropy[available]
+                if (not np.isfinite(weights).all() or np.any(weights < 0)):
+                    raise FloatingPointError('Invalid DECAL entropy-topk sampling weights')
+                total = float(weights.sum())
+                if not np.isfinite(total):
+                    raise FloatingPointError('Invalid DECAL entropy-topk weight total')
+                probabilities_for_sampling = (
+                    np.full(len(available), 1.0 / len(available))
+                    if total <= 0 else weights / total
+                )
+                chosen = int(np.random.choice(available, p=probabilities_for_sampling))
+                selected.append(chosen)
+                available_mask[chosen] = False
+            return np.asarray(selected, dtype=np.int64)
 
         if self.prior == 'entropy':
             selected = []

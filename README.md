@@ -34,6 +34,14 @@ Chạy DECAL với MLP, 100 nhãn ban đầu, 20 nhãn mỗi vòng, ngân sách 
 python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-prior entropy --ocil-target sign --ocil-virtual-lr 0.01 --device auto --output results/decal_mnist_full_batch_loo
 ```
 
+### DECAL với entropy top-k
+
+`--ocil-prior entropy-topk` giới hạn candidate vào 100 mẫu có entropy cao nhất. Trong warm-up, lấy mẫu theo entropy trong nhóm này; sau warm-up, lấy mẫu không hoàn lại theo xác suất `C(x, D_r)` của classifier trong nhóm đó. Chế độ này dùng trực tiếp xác suất classifier, không áp dụng `--ocil-floor`, `--ocil-guidance-power` hoặc `--ocil-exploration`.
+
+```
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms decal --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 500 --trunc 10000 --max-epochs 50 --lr 0.001 --dropout 0.5 --val-per-round 0 --ocil-prior entropy-topk --ocil-top-k 100 --ocil-target sign --ocil-virtual-lr 0.01 --device auto --output results/decal_mnist_entropy_topk
+```
+
 ### CIFAR-10
 Chạy DECAL với ResNet, 500 nhãn ban đầu, 500 nhãn mỗi vòng và ngân sách 5.000 nhãn:
 

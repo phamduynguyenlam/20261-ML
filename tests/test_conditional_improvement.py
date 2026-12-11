@@ -138,6 +138,35 @@ class ConditionalImprovementTests(unittest.TestCase):
         np.testing.assert_allclose(choices[-1][1], expected_warmup)
         self.assertEqual(len(set(selected)), 2)
 
+    def test_entropy_topk_filters_candidates_and_uses_classifier_probabilities(self):
+        strategy = ConditionalImprovementStrategy.__new__(ConditionalImprovementStrategy)
+        strategy.prior = 'entropy-topk'
+        strategy.top_k = 2
+        probabilities = np.full((4, 2), 0.5)
+        entropy = np.array([0.1, 0.9, 0.8, 0.7])
+        scores = np.array([0.99, 0.2, 0.8, 0.1])
+        choices = []
+
+        def choose(available, p=None):
+            choices.append((available.copy(), p.copy()))
+            return int(available[0])
+
+        with patch('numpy.random.choice', side_effect=choose):
+            selected = strategy._select_with_prior(
+                probabilities, np.zeros((4, 2)), entropy, scores, 2, guided=True
+            )
+        self.assertEqual(selected.tolist(), [1, 2])
+        self.assertTrue(set(selected).issubset({1, 2}))
+        np.testing.assert_allclose(choices[0][1], [0.2, 0.8])
+        self.assertEqual(len(choices[1][0]), 1)
+
+        choices.clear()
+        with patch('numpy.random.choice', side_effect=choose):
+            strategy._select_with_prior(
+                probabilities, np.zeros((4, 2)), entropy, scores, 1, guided=False
+            )
+        np.testing.assert_allclose(choices[0][1], [0.9 / 1.7, 0.8 / 1.7])
+
     def test_replay_buffer_is_bounded_and_round_trips(self):
         buffer = ImprovementReplayBuffer(capacity=3)
         for round_index in range(2):

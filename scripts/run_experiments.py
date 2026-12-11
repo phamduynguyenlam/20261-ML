@@ -38,8 +38,11 @@ def main():
     parser.add_argument('--ocil-replay-size', type=int, default=2048)
     parser.add_argument('--ocil-minibatch', type=int, default=64)
     parser.add_argument('--ocil-warmup-rounds', type=int, default=3)
-    parser.add_argument('--ocil-prior', choices=['badge', 'entropy'], default=None,
+    parser.add_argument('--ocil-prior',
+                        choices=['badge', 'entropy', 'entropy-topk'], default=None,
                         help='acquisition prior (default: entropy)')
+    parser.add_argument('--ocil-top-k', type=int, default=100,
+                        help='candidate count for the entropy-topk prior')
     parser.add_argument('--ocil-guidance-power', type=float, default=None,
                         help='power applied to classifier guidance (default: 1.0)')
     parser.add_argument('--ocil-virtual-lr', type=float, default=None,
@@ -81,6 +84,7 @@ def main():
         parser.error('Invalid acquisition hyperparameters')
     if (args.ocil_hidden < 1 or args.ocil_epochs < 1 or args.ocil_replay_size < 1
             or args.ocil_minibatch < 1 or args.ocil_warmup_rounds < 0
+            or args.ocil_top_k < 1
             or not math.isfinite(args.ocil_lr) or args.ocil_lr <= 0
             or not math.isfinite(args.ocil_floor) or not 0 <= args.ocil_floor <= 1
             or not math.isfinite(args.ocil_exploration)
@@ -93,6 +97,8 @@ def main():
                 and (not math.isfinite(args.ocil_virtual_lr)
                      or args.ocil_virtual_lr <= 0))):
         parser.error('Invalid DECAL guidance/virtual-utility hyperparameters')
+    if args.ocil_prior == 'entropy-topk' and args.ocil_top_k < args.nQuery:
+        parser.error('--ocil-top-k must be at least nQuery for the entropy-topk prior')
     if 'decal-no-classifier' in args.algorithms:
         if args.ocil_prior not in (None, 'entropy'):
             parser.error('DECAL w/o Classifier requires --ocil-prior entropy')
@@ -124,6 +130,7 @@ def main():
                        '--ocil-replay-size', str(args.ocil_replay_size),
                        '--ocil-minibatch', str(args.ocil_minibatch),
                        '--ocil-warmup-rounds', str(args.ocil_warmup_rounds),
+                       '--ocil-top-k', str(args.ocil_top_k),
                        '--ocil-floor', str(args.ocil_floor),
                        '--ocil-exploration', str(args.ocil_exploration),
                        '--ocil-selection', args.ocil_selection,
