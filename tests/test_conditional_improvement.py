@@ -17,6 +17,33 @@ from query_strategies.conditional_improvement import ConditionalImprovementStrat
 
 
 class ConditionalImprovementTests(unittest.TestCase):
+    def test_cached_context_matches_direct_context_for_every_prefix(self):
+        torch.manual_seed(13)
+        strategy = ConditionalImprovementStrategy.__new__(ConditionalImprovementStrategy)
+        features = torch.randn(12, 6)
+        residual = torch.randn(12, 3)
+        embeddings = torch.randn(12, 5)
+        residual_unit = F.normalize(residual, dim=1)
+        embedding_unit = F.normalize(embeddings, dim=1)
+        maximum = torch.full((12,), -torch.inf)
+        total = torch.zeros(12)
+        selected = []
+        for chosen in (2, 5, 1, 9):
+            expected = strategy._sequential_context(features, residual, embeddings, selected, 4)
+            actual = torch.zeros(12, 4)
+            actual[:, 0] = len(selected) / 4
+            if selected:
+                actual[:, 1] = 1
+                actual[:, 2] = (2 - 2 * maximum).clamp_min(0).sqrt()
+                actual[:, 3] = total / len(selected)
+            available = [i for i in range(12) if i not in selected]
+            torch.testing.assert_close(actual[available], expected[available, -4:], atol=1e-6, rtol=1e-6)
+            cosine = ((residual_unit @ residual_unit[chosen]) *
+                      (embedding_unit @ embedding_unit[chosen])).clamp(-1, 1)
+            maximum = torch.maximum(maximum, cosine)
+            total += cosine
+            selected.append(chosen)
+
     def test_sequential_prefix_matches_direct_head_updates_and_telescopes(self):
         torch.manual_seed(7)
         embeddings = torch.randn(3, 4, dtype=torch.float64)

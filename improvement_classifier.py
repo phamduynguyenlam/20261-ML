@@ -191,21 +191,18 @@ def compute_sequential_prefix_utilities(
     reference_probabilities = reference_probabilities.to(device=device, dtype=dtype)
     labels = batch_labels.to(device=device, dtype=torch.long)
     reference_labels = reference_labels.to(device=device, dtype=torch.long)
-    similarity = references @ embeddings.T
-    if head_has_bias:
-        similarity = similarity + 1
     residual = probabilities - F.one_hot(labels, num_classes=classes).to(dtype)
-    increments = similarity[:, :, None] * residual[None, :, :]
-    updates = torch.cat((torch.zeros(len(references), 1, classes,
-                                     dtype=dtype, device=device),
-                         increments.cumsum(dim=1)), dim=1)
     logits = reference_probabilities.clamp_min(torch.finfo(dtype).tiny).log()
-    prefix_logits = logits[:, None, :] - learning_rate * updates / batch_size
-    losses = F.cross_entropy(
-        prefix_logits.permute(1, 0, 2).reshape(-1, classes),
-        reference_labels.repeat(batch_size + 1), reduction='none',
-    ).reshape(batch_size + 1, -1).mean(dim=1)
-    utilities = losses[:-1] - losses[1:]
+    previous_loss = F.cross_entropy(logits, reference_labels)
+    utilities = torch.empty(batch_size, dtype=dtype, device=device)
+    for index in range(batch_size):
+        similarity = references @ embeddings[index]
+        if head_has_bias:
+            similarity = similarity + 1
+        logits = logits - (learning_rate / batch_size) * similarity[:, None] * residual[index]
+        loss = F.cross_entropy(logits, reference_labels)
+        utilities[index] = previous_loss - loss
+        previous_loss = loss
     if not torch.isfinite(utilities).all():
         raise FloatingPointError('Non-finite sequential-prefix utilities')
     return utilities

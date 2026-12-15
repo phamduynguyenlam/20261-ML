@@ -320,6 +320,11 @@ class ConditionalImprovementStrategy(Strategy):
         residual[torch.arange(count), pseudo_labels] -= 1
         gradient_norm_squared = (residual.square().sum(1)
                                  * embeddings.square().sum(1)).numpy().astype(np.float64)
+        residual_unit = F.normalize(residual, p=2, dim=1)
+        embedding_unit = F.normalize(embeddings, p=2, dim=1)
+        max_cosine = torch.full((count,), -torch.inf, dtype=embeddings.dtype)
+        sum_cosine = torch.zeros(count, dtype=embeddings.dtype)
+        badge_min_squared = np.full(count, np.inf)
         selected, selected_features, selected_scores, selected_outputs = [], [], [], []
         roles = []
         scoring_seconds = 0.0
@@ -332,8 +337,13 @@ class ConditionalImprovementStrategy(Strategy):
         self.improvement_classifier.eval()
         for _ in range(n):
             scored_at = time.perf_counter()
-            context = self._sequential_context(static_features, residual, embeddings,
-                                               selected, n)
+            batch_context = static_features.new_zeros((count, 4))
+            batch_context[:, 0] = len(selected) / n
+            if selected:
+                batch_context[:, 1] = 1
+                batch_context[:, 2] = (2 - 2 * max_cosine).clamp_min(0).sqrt()
+                batch_context[:, 3] = sum_cosine / len(selected)
+            context = torch.cat((static_features, batch_context), dim=1)
             outputs = self.improvement_classifier(context.to(self.device)).detach()
             if not torch.isfinite(outputs).all():
                 raise FloatingPointError('Non-finite sequential DECAL scores')
@@ -355,13 +365,7 @@ class ConditionalImprovementStrategy(Strategy):
                     weights = entropy[available].astype(np.float64)
                 else:  # BADGE: gradient norm squared at the first step, then D_i(S)^2.
                     if selected:
-                        residual_dot = residual[available] @ residual[selected].T
-                        embedding_dot = embeddings[available] @ embeddings[selected].T
-                        selected_norm = gradient_norm_squared[selected]
-                        squared = (gradient_norm_squared[available, None]
-                                   + selected_norm[None, :]
-                                   - 2 * (residual_dot * embedding_dot).numpy())
-                        weights = np.maximum(squared.min(axis=1), 0)
+                        weights = badge_min_squared[available].copy()
                     else:
                         weights = gradient_norm_squared[available].copy()
                 if guided:
@@ -384,6 +388,15 @@ class ConditionalImprovementStrategy(Strategy):
             selected_outputs.append(float(outputs[chosen].cpu()))
             selected.append(chosen)
             roles.append(role)
+            cosine = ((residual_unit @ residual_unit[chosen]) *
+                      (embedding_unit @ embedding_unit[chosen])).clamp(-1, 1)
+            max_cosine = torch.maximum(max_cosine, cosine)
+            sum_cosine += cosine
+            if self.prior == 'badge':
+                dot = ((residual @ residual[chosen]) *
+                       (embeddings @ embeddings[chosen])).numpy()
+                squared = gradient_norm_squared + gradient_norm_squared[chosen] - 2 * dot
+                badge_min_squared = np.minimum(badge_min_squared, np.maximum(squared, 0))
         return np.asarray(selected, dtype=np.int64), {
             'features': torch.stack(selected_features),
             'guidance_scores': torch.tensor(selected_scores, dtype=torch.float32),
