@@ -29,9 +29,12 @@ def main():
     parser.add_argument('--rounds', type=int, default=0)
     parser.add_argument('--val-per-round', type=int, default=None)
     parser.add_argument('--acq-hidden', type=int, default=32)
-    parser.add_argument('--acq-lr', type=float, default=0.001)
+    parser.add_argument('--acq-lr', type=float, default=0.0003)
     parser.add_argument('--acq-temperature', type=float, default=1.0)
     parser.add_argument('--acq-baseline-decay', type=float, default=0.9)
+    parser.add_argument('--acq-ppo-epochs', type=int, default=5)
+    parser.add_argument('--acq-clip-eps', type=float, default=0.1)
+    parser.add_argument('--acq-target-kl', type=float, default=0.01)
     parser.add_argument('--ocil-hidden', type=int, default=32)
     parser.add_argument('--ocil-lr', type=float, default=0.001)
     parser.add_argument('--ocil-epochs', type=int, default=10)
@@ -57,10 +60,24 @@ def main():
     parser.add_argument('--ocil-exploration', type=float, default=0.1)
     parser.add_argument('--ocil-selection', choices=['badge'], default='badge')
     parser.add_argument('--ocil-use-labeled-distance', type=int, choices=[0, 1], default=1)
+    parser.add_argument('--ocil-utility', choices=['full-batch-loo', 'sequential-prefix'],
+                        default='full-batch-loo')
+    parser.add_argument('--ocil-batch-context', choices=['none', 'gradient-summary'],
+                        default=None)
     parser.add_argument('--path', type=Path, default=Path('data'))
     parser.add_argument('--output', type=Path, default=Path('results'))
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()
+    if args.ocil_batch_context is None:
+        args.ocil_batch_context = ('gradient-summary'
+                                   if args.ocil_utility == 'sequential-prefix' else 'none')
+    if ((args.ocil_utility, args.ocil_batch_context) not in
+            (('full-batch-loo', 'none'), ('sequential-prefix', 'gradient-summary'))):
+        parser.error('Invalid --ocil-utility/--ocil-batch-context combination')
+    if (args.ocil_utility == 'sequential-prefix'
+            and (args.ocil_objective != 'classification'
+                 or args.ocil_target not in (None, 'sign'))):
+        parser.error('Sequential DECAL requires classification and sign targets')
     if args.val_per_round is None:
         # Share the same validation partition and label cost across this run group.
         args.val_per_round = 2 if 'acquisition' in args.algorithms else 0
@@ -84,7 +101,9 @@ def main():
         if args.val_per_round < 1:
             parser.error('acquisition requires --val-per-round > 0')
     if (args.acq_hidden < 1 or args.acq_lr <= 0 or args.acq_temperature <= 0
-            or not 0 <= args.acq_baseline_decay < 1):
+            or not 0 <= args.acq_baseline_decay < 1
+            or args.acq_ppo_epochs < 1 or not 0 < args.acq_clip_eps < 1
+            or not math.isfinite(args.acq_target_kl) or args.acq_target_kl <= 0):
         parser.error('Invalid acquisition hyperparameters')
     if (args.ocil_hidden < 1 or args.ocil_epochs < 1 or args.ocil_replay_size < 1
             or args.ocil_minibatch < 1 or args.ocil_warmup_rounds < 0
@@ -137,6 +156,9 @@ def main():
                        '--acq-hidden', str(args.acq_hidden), '--acq-lr', str(args.acq_lr),
                        '--acq-temperature', str(args.acq_temperature),
                        '--acq-baseline-decay', str(args.acq_baseline_decay),
+                       '--acq-ppo-epochs', str(args.acq_ppo_epochs),
+                       '--acq-clip-eps', str(args.acq_clip_eps),
+                       '--acq-target-kl', str(args.acq_target_kl),
                        '--ocil-hidden', str(args.ocil_hidden), '--ocil-lr', str(args.ocil_lr),
                        '--ocil-epochs', str(args.ocil_epochs),
                        '--ocil-replay-size', str(args.ocil_replay_size),
@@ -148,6 +170,8 @@ def main():
                        '--ocil-exploration', str(args.ocil_exploration),
                        '--ocil-selection', args.ocil_selection,
                        '--ocil-use-labeled-distance', str(args.ocil_use_labeled_distance),
+                       '--ocil-utility', args.ocil_utility,
+                       '--ocil-batch-context', args.ocil_batch_context,
                        '--path', str(args.path.resolve()), '--output', str(output)]
             for flag, value in (
                     ('--ocil-prior', args.ocil_prior),

@@ -12,6 +12,7 @@ from improvement_classifier import (
     ImprovementClassifier,
     ImprovementReplayBuffer,
     compute_full_batch_loo_utilities,
+    compute_sequential_prefix_utilities,
     improvement_targets_from_utilities,
     standardize_regression_utilities,
 )
@@ -21,6 +22,7 @@ from .strategy import Strategy
 
 class ConditionalImprovementStrategy(Strategy):
     VERSION = 'decal-full-batch-loo-v1'
+    SEQUENTIAL_VERSION = 'decal-sequential-prefix-gradient-summary-v1'
 
     def __init__(self, X, Y, idxs_lb, net, handler, args):
         super().__init__(X, Y, idxs_lb, net, handler, args)
@@ -29,7 +31,18 @@ class ConditionalImprovementStrategy(Strategy):
         self.objective = args.get('ocil_objective', 'classification')
         if self.objective not in ('classification', 'regression'):
             raise ValueError(f'Unsupported DECAL objective: {self.objective}')
-        self.utility_mode = 'full-batch-loo'
+        self.utility_mode = args.get('ocil_utility', 'full-batch-loo')
+        self.batch_context = args.get('ocil_batch_context', 'none')
+        if ((self.utility_mode, self.batch_context) not in
+                (('full-batch-loo', 'none'),
+                 ('sequential-prefix', 'gradient-summary'))):
+            raise ValueError('Invalid DECAL utility/batch-context combination')
+        if (self.utility_mode == 'sequential-prefix'
+                and (self.objective != 'classification'
+                     or args.get('ocil_target', 'sign') != 'sign')):
+            raise ValueError('Sequential DECAL requires classification and sign targets')
+        self.version = (self.SEQUENTIAL_VERSION if self.utility_mode == 'sequential-prefix'
+                        else self.VERSION)
         self.target_mode = args.get('ocil_target', 'sign')
         self.warmup_rounds = args['ocil_warmup_rounds']
         self.use_labeled_distance = bool(args['ocil_use_labeled_distance'])
@@ -40,14 +53,19 @@ class ConditionalImprovementStrategy(Strategy):
         self.epochs = args['ocil_epochs']
         self.minibatch = args['ocil_minibatch']
         self.learning_rate = args['ocil_lr']
-        self.input_dim = 2 * self.n_classes + (9 if self.use_labeled_distance else 8)
+        self.static_dim = 2 * self.n_classes + (9 if self.use_labeled_distance else 8)
+        self.input_dim = self.static_dim + (4 if self.batch_context == 'gradient-summary' else 0)
         self.improvement_classifier = ImprovementClassifier(
             self.input_dim, hidden=args['ocil_hidden']
         ).to(self.device)
         self.optimizer = torch.optim.Adam(
             self.improvement_classifier.parameters(), lr=self.learning_rate
         )
-        self.replay = ImprovementReplayBuffer(args['ocil_replay_size'])
+        self.replay = ImprovementReplayBuffer(
+            args['ocil_replay_size'],
+            version=('ocil-replay-sequential-prefix-v1'
+                     if self.utility_mode == 'sequential-prefix' else None),
+        )
         self.completed_rounds = 0
         self.update_count = 0
         self.regression_round_count = 0
@@ -134,7 +152,7 @@ class ConditionalImprovementStrategy(Strategy):
         ))
         state = state.expand(len(indices), -1)
         features = torch.cat((point_features, state), dim=1)
-        if features.shape[1] != self.input_dim or not torch.isfinite(features).all():
+        if features.shape[1] != self.static_dim or not torch.isfinite(features).all():
             raise FloatingPointError('Invalid DECAL feature snapshot')
         reference_indices = torch.as_tensor(labeled_indices, dtype=torch.long)
         return (
@@ -279,6 +297,103 @@ class ConditionalImprovementStrategy(Strategy):
             'selection_roles': None,
         }
 
+    def _sequential_context(self, static_features, residual, embeddings, selected, batch_size):
+        count = len(static_features)
+        context = static_features.new_zeros((count, 4))
+        context[:, 0] = len(selected) / batch_size
+        if selected:
+            residual_unit = F.normalize(residual, p=2, dim=1)
+            embedding_unit = F.normalize(embeddings, p=2, dim=1)
+            cosine = ((residual_unit @ residual_unit[selected].T)
+                      * (embedding_unit @ embedding_unit[selected].T)).clamp(-1, 1)
+            context[:, 1] = 1.0  # has_selected
+            context[:, 2] = (2 - 2 * cosine.max(dim=1).values).clamp_min(0).sqrt()
+            context[:, 3] = cosine.mean(dim=1)
+        return torch.cat((static_features, context), dim=1)
+
+    @torch.no_grad()
+    def _select_sequential(self, static_features, embeddings, probabilities, n, guided):
+        count = len(static_features)
+        entropy = -torch.special.xlogy(probabilities, probabilities).sum(1).numpy()
+        pseudo_labels = probabilities.argmax(dim=1)
+        residual = probabilities.clone()
+        residual[torch.arange(count), pseudo_labels] -= 1
+        gradient_norm_squared = (residual.square().sum(1)
+                                 * embeddings.square().sum(1)).numpy().astype(np.float64)
+        selected, selected_features, selected_scores, selected_outputs = [], [], [], []
+        roles = []
+        scoring_seconds = 0.0
+        candidate_pool_size = (min(self.top_k, count)
+                               if self.prior == 'entropy-topk' and guided else count)
+        exploitation_quota = (math.floor((1 - self.exploration) * n)
+                              if self.prior == 'entropy-topk' and guided else 0)
+        top_candidates = (np.argsort(-entropy, kind='stable')[:candidate_pool_size]
+                          if self.prior == 'entropy-topk' and guided else None)
+        self.improvement_classifier.eval()
+        for _ in range(n):
+            scored_at = time.perf_counter()
+            context = self._sequential_context(static_features, residual, embeddings,
+                                               selected, n)
+            outputs = self.improvement_classifier(context.to(self.device)).detach()
+            if not torch.isfinite(outputs).all():
+                raise FloatingPointError('Non-finite sequential DECAL scores')
+            selection_scores, guidance_scores = self._scores_from_outputs(outputs)
+            scoring_seconds += time.perf_counter() - scored_at
+            scores = selection_scores.cpu().numpy().astype(np.float64)
+            guidance = guidance_scores.cpu().numpy().astype(np.float64)
+            available_mask = np.ones(count, dtype=bool)
+            available_mask[selected] = False
+            available = np.flatnonzero(available_mask)
+            if self.prior == 'entropy-topk' and guided and len(selected) < exploitation_quota:
+                candidates = top_candidates[available_mask[top_candidates]]
+                chosen = int(candidates[np.argmax(scores[candidates])])
+                role = 'exploitation'
+            else:
+                if self.prior == 'uniform':
+                    weights = np.ones(len(available), dtype=np.float64)
+                elif self.prior in ('entropy', 'entropy-topk'):
+                    weights = entropy[available].astype(np.float64)
+                else:  # BADGE: gradient norm squared at the first step, then D_i(S)^2.
+                    if selected:
+                        residual_dot = residual[available] @ residual[selected].T
+                        embedding_dot = embeddings[available] @ embeddings[selected].T
+                        selected_norm = gradient_norm_squared[selected]
+                        squared = (gradient_norm_squared[available, None]
+                                   + selected_norm[None, :]
+                                   - 2 * (residual_dot * embedding_dot).numpy())
+                        weights = np.maximum(squared.min(axis=1), 0)
+                    else:
+                        weights = gradient_norm_squared[available].copy()
+                if guided:
+                    weights *= np.power(
+                        self.floor + (1 - self.floor) * guidance[available],
+                        self.guidance_power,
+                    )
+                if not np.isfinite(weights).all() or (weights < 0).any():
+                    raise FloatingPointError('Invalid sequential DECAL prior weights')
+                total = weights.sum()
+                probabilities_draw = (weights / total if total > 0
+                                      else np.full(len(available), 1 / len(available)))
+                if guided:
+                    probabilities_draw = ((1 - self.exploration) * probabilities_draw
+                                          + self.exploration / len(available))
+                chosen = int(np.random.choice(available, p=probabilities_draw))
+                role = 'exploration' if self.prior == 'entropy-topk' else None
+            selected_features.append(context[chosen].detach().cpu().clone())
+            selected_scores.append(float(guidance[chosen]))
+            selected_outputs.append(float(outputs[chosen].cpu()))
+            selected.append(chosen)
+            roles.append(role)
+        return np.asarray(selected, dtype=np.int64), {
+            'features': torch.stack(selected_features),
+            'guidance_scores': torch.tensor(selected_scores, dtype=torch.float32),
+            'predicted_outputs': torch.tensor(selected_outputs, dtype=torch.float32),
+            'candidate_pool_size': candidate_pool_size,
+            'selection_roles': (np.asarray(roles, dtype='<U12')
+                                if self.prior == 'entropy-topk' else None),
+            'scoring_seconds': scoring_seconds,
+        }
+
     def _scores_from_outputs(self, outputs):
         guidance_scores = outputs.sigmoid()
         selection_scores = (
@@ -308,36 +423,44 @@ class ConditionalImprovementStrategy(Strategy):
          )
         guided = (self.completed_rounds >= self.warmup_rounds
                   and self.update_count > 0)
-        predicted_outputs = self.improvement_classifier(
-            features.to(self.device)
-        ).detach()
-        if not torch.isfinite(predicted_outputs).all():
-            raise FloatingPointError('Non-finite DECAL acquisition outputs')
-        selection_scores, guidance_scores = self._scores_from_outputs(predicted_outputs)
-        selection_scores = selection_scores.cpu().numpy().astype(np.float64)
-        guidance_scores = guidance_scores.cpu().numpy().astype(np.float64)
-        scores = selection_scores if guided else np.zeros(len(indices), dtype=np.float64)
         entropy = -torch.special.xlogy(probabilities, probabilities).sum(1)
-
-        selected_offsets, selection_details = self._select_with_prior(
-            probabilities.numpy(), embeddings.numpy(),
-            entropy.detach().cpu().numpy().astype(np.float64),
-            scores, n, guided,
-        )
+        if self.utility_mode == 'sequential-prefix':
+            selected_offsets, selection_details = self._select_sequential(
+                features, embeddings, probabilities, n, guided,
+            )
+            selected_features = selection_details.pop('features')
+            selected_scores = selection_details.pop('guidance_scores')
+            selected_outputs = selection_details.pop('predicted_outputs')
+        else:
+            predicted_outputs = self.improvement_classifier(
+                features.to(self.device)
+            ).detach()
+            if not torch.isfinite(predicted_outputs).all():
+                raise FloatingPointError('Non-finite DECAL acquisition outputs')
+            selection_scores, guidance_scores = self._scores_from_outputs(predicted_outputs)
+            selection_scores = selection_scores.cpu().numpy().astype(np.float64)
+            guidance_scores = guidance_scores.cpu().numpy().astype(np.float64)
+            scores = selection_scores if guided else np.zeros(len(indices), dtype=np.float64)
+            selected_offsets, selection_details = self._select_with_prior(
+                probabilities.numpy(), embeddings.numpy(),
+                entropy.detach().cpu().numpy().astype(np.float64),
+                scores, n, guided,
+            )
+            selected_features = features[selected_offsets].detach().clone()
+            selected_scores = torch.as_tensor(
+                guidance_scores[selected_offsets], dtype=torch.float32
+            )
+            selected_outputs = predicted_outputs[selected_offsets].detach().cpu()
         selected_indices = indices[selected_offsets]
         self.pending_snapshot = {
             'indices': selected_indices.copy(),
             'embeddings': embeddings[selected_offsets].detach().clone(),
             'probabilities': probabilities[selected_offsets].detach().clone(),
-            'features': features[selected_offsets].detach().clone(),
-            'classifier_scores': torch.as_tensor(
-                guidance_scores[selected_offsets], dtype=torch.float32
-            ),
-            'guidance_scores': torch.as_tensor(
-                guidance_scores[selected_offsets], dtype=torch.float32
-            ),
+            'features': selected_features,
+            'classifier_scores': selected_scores,
+            'guidance_scores': selected_scores,
             'predicted_utilities': (
-                predicted_outputs[selected_offsets].detach().clone()
+                selected_outputs.detach().clone()
                 if self.objective == 'regression' else None
             ),
             'selected_entropy_mean': float(
@@ -389,15 +512,27 @@ class ConditionalImprovementStrategy(Strategy):
         if len(labels) != len(queried_indices):
             raise ValueError('Observed labels do not match the queried batch size')
         contribution_started = time.perf_counter()
-        utilities = compute_full_batch_loo_utilities(
+        utility_args = (
             self.pending_snapshot['embeddings'],
-            self.pending_snapshot['probabilities'],
-            labels,
+            self.pending_snapshot['probabilities'], labels,
             self.pending_snapshot['reference_embeddings'],
             self.pending_snapshot['reference_probabilities'],
             self.pending_snapshot['reference_labels'],
-            learning_rate=self.virtual_learning_rate,
         )
+        if self.utility_mode == 'sequential-prefix':
+            head = (getattr(self.clf, 'linear', None)
+                    or getattr(self.clf, 'classifier', None)
+                    or getattr(self.clf, 'lm', None))
+            if head is None or not isinstance(head, torch.nn.Linear):
+                raise ValueError('Sequential DECAL needs a linear classifier head')
+            utilities = compute_sequential_prefix_utilities(
+                *utility_args, learning_rate=self.virtual_learning_rate,
+                head_has_bias=head.bias is not None,
+            )
+        else:
+            utilities = compute_full_batch_loo_utilities(
+                *utility_args, learning_rate=self.virtual_learning_rate,
+            )
         standardized_utilities = None
         utility_standard_deviation = utilities.std(unbiased=False)
         if self.objective == 'regression':
@@ -416,6 +551,9 @@ class ConditionalImprovementStrategy(Strategy):
             'selected_indices': queried_indices.tolist(),
             'prior': self.prior,
             'utility_mode': self.utility_mode,
+            'batch_context': getattr(self, 'batch_context', 'none'),
+            'scoring_seconds': self.pending_snapshot.get('scoring_seconds'),
+            'position_pre_update_auroc': None,
             'target_mode': self.target_mode,
             'reference_size': len(self.pending_snapshot['reference_labels']),
             'candidate_pool_size': self.pending_snapshot['candidate_pool_size'],
@@ -519,16 +657,37 @@ class ConditionalImprovementStrategy(Strategy):
                 details['pre_update_auroc'] = float(roc_auc_score(
                     targets.detach().cpu().numpy(), pre_update_scores
                 ))
-            should_train = (
+            if self.utility_mode == 'sequential-prefix':
+                position_aurocs = []
+                for position in range(len(targets)):
+                    past_scores = []
+                    past_targets = []
+                    for entry in self.replay.entries:
+                        if entry.get('position') == position:
+                            past_scores.append(float(entry['score']))
+                            past_targets.append(int(entry['target']))
+                    past_scores.append(float(classifier_scores[position]))
+                    past_targets.append(int(utilities[position] > 0))
+                    position_aurocs.append(
+                        float(roc_auc_score(past_targets, past_scores))
+                        if len(set(past_targets)) == 2 else None
+                    )
+                details['position_pre_update_auroc'] = position_aurocs
+                defined = [value for value in position_aurocs if value is not None]
+                details['position_pre_update_auroc_mean'] = (
+                    float(np.mean(defined)) if defined else None
+                )
+            should_train = (self.utility_mode == 'sequential-prefix' or (
                 not (self.objective == 'regression'
                      and float(utility_standard_deviation) < 1e-8)
                 and (self.objective == 'regression'
-                     or not torch.equal(utilities, utilities[0].expand_as(utilities)))
-            )
+                     or not torch.equal(utilities, utilities[0].expand_as(utilities)))))
             if should_train:
                 self.replay.add(
                     self.pending_snapshot['features'], targets, utilities,
                     details['round'],
+                    scores=(classifier_scores if self.utility_mode == 'sequential-prefix'
+                            else None),
                 )
                 details['classifier_loss'] = self.update_improvement_classifier()
                 if self.objective == 'regression':
@@ -540,7 +699,7 @@ class ConditionalImprovementStrategy(Strategy):
 
     def state_dict(self):
         return {
-            'version': self.VERSION,
+            'version': self.version,
             'classifier': {
                 key: value.detach().cpu().clone()
                 for key, value in self.improvement_classifier.state_dict().items()
@@ -554,7 +713,7 @@ class ConditionalImprovementStrategy(Strategy):
         }
 
     def load_state_dict(self, state):
-        if state.get('version') != self.VERSION:
+        if state.get('version') != self.version:
             raise ValueError('Incompatible DECAL checkpoint version')
         self.improvement_classifier.load_state_dict(state['classifier'])
         self.optimizer.load_state_dict(state['optimizer'])

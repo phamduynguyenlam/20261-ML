@@ -24,9 +24,9 @@ class AcquisitionPolicyTests(unittest.TestCase):
         embeddings = torch.nn.functional.normalize(torch.randn(13, 4), dim=1)
         return FeatureSnapshot(np.arange(13) + 5, features, embeddings, torch.zeros(7))
 
-    def test_sampling_recompute_negative_reward_ema_and_one_step(self):
+    def test_sampling_recompute_negative_reward_ema_and_ppo_epochs(self):
         snapshot = self.snapshot()
-        policy = AcquisitionPolicy(11, hidden=8)
+        policy = AcquisitionPolicy(11, hidden=8, target_kl=1e6)
         before_features = snapshot.features.detach().clone()
         trajectory = policy.sample(snapshot, 5)
         self.assertEqual(len(set(trajectory.indices)), 5)
@@ -36,13 +36,19 @@ class AcquisitionPolicyTests(unittest.TestCase):
         self.assertFalse(trajectory.log_probs.requires_grad)
         with patch.object(policy.optimizer, 'step', wraps=policy.optimizer.step) as step:
             result = policy.update(snapshot, trajectory, -0.5)
-        self.assertEqual(step.call_count, 1)
+        self.assertEqual(step.call_count, 5)
         self.assertEqual(policy.update_count, 1)
+        self.assertEqual(policy.optimizer_step_count, 5)
+        self.assertEqual(result['ppo_epochs_completed'], 5)
+        self.assertEqual(len(result['ppo_epoch_metrics']), 5)
         self.assertEqual(result['reward'], -0.5)
         self.assertEqual(result['baseline_before'], 0)
         self.assertEqual(result['advantage'], -0.5)
         self.assertAlmostEqual(result['baseline_after'], -0.05)
-        self.assertAlmostEqual(result['policy_loss'], 0.5 * float(log_probs.detach().sum()), places=5)
+        self.assertTrue(np.isfinite(result['ppo_loss']))
+        self.assertTrue(np.isfinite(result['conditional_kl']))
+        self.assertGreaterEqual(result['conditional_kl'], 0)
+        self.assertFalse(result['ppo_early_stopped'])
         self.assertIsNone(snapshot.features.grad)
         self.assertTrue(torch.equal(before_features, snapshot.features.detach()))
         with self.assertRaisesRegex(ValueError, 'Stale trajectory'):
@@ -51,6 +57,31 @@ class AcquisitionPolicyTests(unittest.TestCase):
         result = policy.update(snapshot, second, 0.2)
         self.assertAlmostEqual(result['advantage'], 0.25)
         self.assertAlmostEqual(result['baseline_after'], -0.025)
+
+    def test_ppo_objective_uses_step_ratios_and_clips_both_advantage_signs(self):
+        old = torch.zeros(2)
+        new = torch.tensor([np.log(1.5), np.log(0.5)], requires_grad=True)
+        positive, ratios = AcquisitionPolicy.ppo_objective(new, old, 2.0, 0.1)
+        negative, _ = AcquisitionPolicy.ppo_objective(new, old, -2.0, 0.1)
+        torch.testing.assert_close(ratios, torch.tensor([1.5, 0.5], dtype=ratios.dtype))
+        self.assertAlmostEqual(float(positive), -1.6, places=6)
+        self.assertAlmostEqual(float(negative), 2.4, places=6)
+        positive.backward()
+        self.assertAlmostEqual(float(new.grad[0]), 0, places=6)
+        self.assertGreater(abs(float(new.grad[1])), 0)
+
+    def test_ppo_stops_on_full_conditional_kl_and_keeps_old_logs(self):
+        snapshot = self.snapshot()
+        policy = AcquisitionPolicy(11, hidden=8, learning_rate=0.1,
+                                   target_kl=1e-12, ppo_epochs=5)
+        trajectory = policy.sample(snapshot, 5)
+        before = trajectory.log_probs.clone()
+        result = policy.update(snapshot, trajectory, 0.5)
+        self.assertEqual(result['ppo_epochs_completed'], 1)
+        self.assertTrue(result['ppo_early_stopped'])
+        self.assertGreater(result['conditional_kl'], 1e-12)
+        torch.testing.assert_close(trajectory.log_probs, before)
+        self.assertAlmostEqual(policy.baseline, 0.05)
 
     def test_sampling_is_categorical_not_argmax(self):
         snapshot = self.snapshot()
@@ -102,6 +133,7 @@ class AcquisitionPolicyTests(unittest.TestCase):
             second = restored.sample(snapshot, 4)
         self.assertEqual(first.positions, second.positions)
         self.assertEqual(restored.baseline, policy.baseline)
+        self.assertEqual(restored.optimizer_step_count, policy.optimizer_step_count)
 
     def test_legacy_checkpoint_rejected_clearly(self):
         with self.assertRaisesRegex(ValueError, 'Legacy bandit checkpoint'):

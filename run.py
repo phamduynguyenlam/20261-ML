@@ -15,6 +15,7 @@ from torchvision import transforms
 from sklearn.preprocessing import LabelEncoder
 
 from acquisition_policy import AcquisitionPolicy
+from batch_diversity import batch_diversity_metrics
 from dataset import get_dataset, get_handler
 from models import MLP, LinearModel
 from pool_state import PoolState
@@ -61,9 +62,12 @@ def main(argv=None):
     parser.add_argument('--val-per-round', type=int, default=None,
                         help='validation labels per round, included in budget (acquisition: 2, others: 0)')
     parser.add_argument('--acq-hidden', type=int, default=32)
-    parser.add_argument('--acq-lr', type=float, default=0.001)
+    parser.add_argument('--acq-lr', type=float, default=0.0003)
     parser.add_argument('--acq-temperature', type=float, default=1.0)
     parser.add_argument('--acq-baseline-decay', type=float, default=0.9)
+    parser.add_argument('--acq-ppo-epochs', type=int, default=5)
+    parser.add_argument('--acq-clip-eps', type=float, default=0.1)
+    parser.add_argument('--acq-target-kl', type=float, default=0.01)
     parser.add_argument('--ocil-hidden', type=int, default=32)
     parser.add_argument('--ocil-lr', type=float, default=0.001)
     parser.add_argument('--ocil-epochs', type=int, default=10)
@@ -88,6 +92,10 @@ def main(argv=None):
     parser.add_argument('--ocil-exploration', type=float, default=0.1)
     parser.add_argument('--ocil-selection', choices=['badge'], default='badge')
     parser.add_argument('--ocil-use-labeled-distance', type=int, choices=[0, 1], default=1)
+    parser.add_argument('--ocil-utility', choices=['full-batch-loo', 'sequential-prefix'],
+                        default=None)
+    parser.add_argument('--ocil-batch-context', choices=['none', 'gradient-summary'],
+                        default=None)
     opts = parser.parse_args(argv)
     if opts.alg == 'decal-no-classifier' and opts.ocil_objective != 'classification':
         parser.error('DECAL w/o Classifier has no acquisition objective')
@@ -115,11 +123,19 @@ def main(argv=None):
         opts.ocil_top_k if opts.ocil_top_k is not None
         else saved_config.get('ocil_top_k', 100)
     )
+    saved_utility = saved_config.get('ocil_utility', 'full-batch-loo')
+    if saved_utility not in ('full-batch-loo', 'sequential-prefix'):
+        saved_utility = 'full-batch-loo'
+    opts.ocil_utility = opts.ocil_utility or saved_utility
+    opts.ocil_batch_context = (opts.ocil_batch_context or
+                               saved_config.get('ocil_batch_context',
+                                                'gradient-summary' if opts.ocil_utility == 'sequential-prefix'
+                                                else 'none'))
     opts.ocil_acquisition_version = (
-        'entropy-topk-two-stage-v1'
-        if opts.ocil_prior == 'entropy-topk' else 'standard-prior-v1'
+        'sequential-gradient-summary-v1' if opts.ocil_utility == 'sequential-prefix'
+        else 'entropy-topk-two-stage-v1' if opts.ocil_prior == 'entropy-topk'
+        else 'standard-prior-v1'
     )
-    opts.ocil_utility = 'full-batch-loo'
     opts.ocil_virtual_lr = (
         opts.ocil_virtual_lr if opts.ocil_virtual_lr is not None
         else saved_config.get('ocil_virtual_lr', 0.01)
@@ -160,10 +176,19 @@ def main(argv=None):
         parser.error('DECAL requires --val-per-round 0')
     if opts.alg == 'decal-no-classifier' and opts.val_per_round != 0:
         parser.error('DECAL w/o Classifier requires --val-per-round 0')
+    if ((opts.ocil_utility, opts.ocil_batch_context) not in
+            (('full-batch-loo', 'none'), ('sequential-prefix', 'gradient-summary'))):
+        parser.error('Invalid --ocil-utility/--ocil-batch-context combination')
+    if (opts.alg == 'decal' and opts.ocil_utility == 'sequential-prefix'
+            and (opts.ocil_objective != 'classification' or opts.ocil_target != 'sign')):
+        parser.error('Sequential DECAL requires classification and sign targets')
     if (opts.acq_hidden < 1 or not math.isfinite(opts.acq_lr) or opts.acq_lr <= 0
             or not math.isfinite(opts.acq_temperature) or opts.acq_temperature <= 0
-            or not 0 <= opts.acq_baseline_decay < 1):
-        parser.error('Invalid acquisition hidden/lr/temperature/baseline-decay')
+            or not 0 <= opts.acq_baseline_decay < 1
+            or opts.acq_ppo_epochs < 1
+            or not math.isfinite(opts.acq_clip_eps) or not 0 < opts.acq_clip_eps < 1
+            or not math.isfinite(opts.acq_target_kl) or opts.acq_target_kl <= 0):
+        parser.error('Invalid acquisition/PPO hyperparameters')
     if (opts.ocil_hidden < 1 or opts.ocil_epochs < 1 or opts.ocil_replay_size < 1
             or opts.ocil_minibatch < 1 or opts.ocil_warmup_rounds < 0
             or opts.ocil_top_k < 1
@@ -312,6 +337,7 @@ def main(argv=None):
     args['ocil_objective'] = opts.ocil_objective
     args['ocil_top_k'] = opts.ocil_top_k
     args['ocil_utility'] = opts.ocil_utility
+    args['ocil_batch_context'] = opts.ocil_batch_context
     args['ocil_guidance_power'] = opts.ocil_guidance_power
     args['ocil_virtual_lr'] = opts.ocil_virtual_lr
     if opts.max_epochs is not None:
@@ -446,7 +472,10 @@ def main(argv=None):
             policy = AcquisitionPolicy(strategy.point_feature_dim, strategy.device,
                                        hidden=opts.acq_hidden, learning_rate=opts.acq_lr,
                                        temperature=opts.acq_temperature,
-                                       baseline_decay=opts.acq_baseline_decay)
+                                       baseline_decay=opts.acq_baseline_decay,
+                                       ppo_epochs=opts.acq_ppo_epochs,
+                                       clip_eps=opts.acq_clip_eps,
+                                       target_kl=opts.acq_target_kl)
         acquisition_history = []
     elif opts.alg == 'decal':
         acquisition_history = []
@@ -515,6 +544,7 @@ def main(argv=None):
 
     for rd in range(start_round, NUM_ROUND + 1):
         acquisition_seconds = feature_seconds = sampling_seconds = policy_update_seconds = 0.0
+        diversity_metrics = batch_diversity_metrics(torch.empty(0, 1))
         improvement_update_seconds = 0.0
         val_ce_before = val_ce_after = reward = None
         snapshot = trajectory = update_metrics = None
@@ -582,6 +612,17 @@ def main(argv=None):
             sync_device()
             acquisition_seconds = time.perf_counter() - started
 
+            # Diagnose within-batch redundancy using the pre-training classifier.
+            # Dummy targets keep unlabeled pool labels out of acquisition diagnostics.
+            if len(q_idxs) > 1:
+                sync_device()
+                with acquisition_rng(opts.seed, rd * 16 + 12):
+                    selected_embeddings = strategy.get_embedding(
+                        X_pool[q_idxs], torch.zeros(len(q_idxs), dtype=torch.long)
+                    )
+                    diversity_metrics = batch_diversity_metrics(selected_embeddings)
+                sync_device()
+
         sync_device()
         started = time.perf_counter()
         strategy.train(reset=True, verbose=False)
@@ -615,7 +656,13 @@ def main(argv=None):
                             evaluate_seconds=evaluate_seconds, epochs=strategy.epochs_trained,
                             seed=opts.seed, alg=opts.alg, val_ce_before=val_ce_before,
                             val_ce_after=val_ce_after, reward=reward, feature_seconds=feature_seconds,
-                            sampling_seconds=sampling_seconds, policy_update_seconds=policy_update_seconds))
+                            sampling_seconds=sampling_seconds, policy_update_seconds=policy_update_seconds,
+                            **diversity_metrics))
+        if update_metrics is not None:
+            for key in ('ppo_epochs_completed', 'ppo_loss', 'ratio_mean', 'ratio_min',
+                        'ratio_max', 'clip_fraction', 'conditional_kl',
+                        'policy_entropy_normalized', 'gradient_norm', 'advantage'):
+                history[-1][key] = update_metrics[key]
         if acquisition_details is not None:
             if improvement_state is not None:
                 history[-1]['improvement_update_seconds'] = improvement_update_seconds
@@ -631,7 +678,8 @@ def main(argv=None):
                     'pre_update_spearman', 'pre_update_pearson',
                     'pre_update_mae', 'pre_update_mse',
                     'regression_training_loss', 'regression_update_skipped',
-                    'regression_skipped_update_fraction', 'contribution_seconds'):
+                    'regression_skipped_update_fraction', 'contribution_seconds',
+                    'scoring_seconds', 'position_pre_update_auroc_mean'):
                 history[-1][f'ocil_{key}'] = acquisition_details.get(key)
         if policy is not None and rd > 0:
             metrics = dict(reward=reward, baseline_before=policy.baseline, baseline_after=policy.baseline,
@@ -642,9 +690,11 @@ def main(argv=None):
             acquisition_history.append(dict(round=rd, selected_indices=selected_original_indices.tolist(),
                                             **metrics, feature_seconds=feature_seconds,
                                             sampling_seconds=sampling_seconds,
-                                            policy_update_seconds=policy_update_seconds))
+                                            policy_update_seconds=policy_update_seconds,
+                                            **diversity_metrics))
         if acquisition_details is not None:
             entry = dict(acquisition_details)
+            entry.update(diversity_metrics)
             if improvement_state is not None:
                 entry['improvement_update_seconds'] = improvement_update_seconds
             acquisition_history.append(entry)

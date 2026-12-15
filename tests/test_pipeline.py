@@ -48,6 +48,21 @@ class PipelineTests(unittest.TestCase):
             run.main(argv)
         return torch.load(directory / 'checkpoint.pt', weights_only=False), directory
 
+    def test_batch_diversity_is_logged_for_decal_and_baselines(self):
+        options = ['--nEnd', '10', '--rounds', '1', '--dropout', '0.5']
+        for alg in ('rand', 'entropy', 'decal'):
+            saved, directory = self.execute(f'diversity-{alg}', alg, options)
+            row = pd.read_csv(directory / 'metrics.csv').iloc[1]
+            for field in ('batch_nn_distance_mean', 'batch_nn_distance_median',
+                          'batch_nn_distance_min'):
+                self.assertTrue(np.isfinite(row[field]))
+                self.assertGreaterEqual(row[field], 0)
+            if alg == 'decal':
+                self.assertEqual(
+                    saved['acquisition_history'][0]['batch_nn_distance_mean'],
+                    row['batch_nn_distance_mean'],
+                )
+
     def test_five_methods_budget_epochs_and_shared_initial_pool(self):
         initial = []
         for alg in ('rand', 'entropy', 'coreset', 'badge', 'bald'):
@@ -355,6 +370,74 @@ class PipelineTests(unittest.TestCase):
                     'ocil_contribution_seconds'):
             self.assertIn(key, pd.read_csv(resumed_directory / 'metrics.csv').columns)
 
+    def test_sequential_decal_privacy_frozen_selection_and_resume(self):
+        from query_strategies.conditional_improvement import ConditionalImprovementStrategy
+        common = ['--nEnd', '14', '--ocil-utility', 'sequential-prefix',
+                  '--ocil-batch-context', 'gradient-summary',
+                  '--ocil-prior', 'entropy', '--ocil-warmup-rounds', '0',
+                  '--ocil-epochs', '1', '--ocil-minibatch', '4']
+        observed_calls = []
+        original_query = ConditionalImprovementStrategy.query
+
+        def checked_query(strategy, n):
+            classifier_before = [p.detach().clone() for p in strategy.clf.parameters()]
+            learner_before = [p.detach().clone() for p in strategy.improvement_classifier.parameters()]
+            with patch.object(strategy, 'get_embedding', wraps=strategy.get_embedding) as embedding:
+                selected = original_query(strategy, n)
+            self.assertEqual(embedding.call_count, 1)
+            self.assertTrue(all(torch.equal(a, b) for a, b in zip(
+                classifier_before, strategy.clf.parameters())))
+            self.assertTrue(all(torch.equal(a, b) for a, b in zip(
+                learner_before, strategy.improvement_classifier.parameters())))
+            observed_calls.append(1)
+            return selected
+
+        with patch.object(ConditionalImprovementStrategy, 'query', checked_query):
+            full, _ = self.execute('sequential-full', 'decal', [*common, '--rounds', '2'])
+        first, directory = self.execute('sequential-resume', 'decal',
+                                        [*common, '--rounds', '1'])
+        resumed, _ = self.execute('sequential-resume', 'decal',
+                                  [*common, '--resume', str(directory / 'checkpoint.pt')])
+        self.assertEqual(len(observed_calls), 2)
+        self.assertEqual(full['selections'], resumed['selections'])
+        self.assertEqual(full['config']['ocil_utility'], 'sequential-prefix')
+        self.assertEqual(first['improvement_state']['version'],
+                         ConditionalImprovementStrategy.SEQUENTIAL_VERSION)
+        self.assertEqual(first['improvement_state']['replay']['version'],
+                         'ocil-replay-sequential-prefix-v1')
+        self.assertEqual(len(full['acquisition_history'][0]['position_pre_update_auroc']), 4)
+        for key, value in full['improvement_state']['classifier'].items():
+            self.assertTrue(torch.equal(value, resumed['improvement_state']['classifier'][key]))
+
+        original_order = np.random.RandomState(7).permutation(len(self.data[1]))
+        initial = np.arange(len(self.data[1]))
+        np.random.default_rng(7).shuffle(initial)
+        changed_labels = self.data[1].clone()
+        changed_labels[np.setdiff1d(np.arange(len(initial)), original_order[initial[:6]])] = 9
+        changed_data = (self.data[0], changed_labels, self.data[2], self.data[3])
+        original, _ = self.execute('sequential-label-a', 'decal',
+                                   [*common, '--nEnd', '10', '--rounds', '1'])
+        changed, _ = self.execute('sequential-label-b', 'decal',
+                                  [*common, '--nEnd', '10', '--rounds', '1'], changed_data)
+        self.assertEqual(original['selections'], changed['selections'])
+        old_features = original['improvement_state']['replay']['entries']
+        new_features = changed['improvement_state']['replay']['entries']
+        for left, right in zip(old_features, new_features):
+            torch.testing.assert_close(left['features'], right['features'])
+
+    def test_sequential_decal_supports_existing_priors(self):
+        for prior in ('entropy', 'uniform', 'badge', 'entropy-topk'):
+            extra = ['--nEnd', '10', '--rounds', '1',
+                     '--ocil-utility', 'sequential-prefix',
+                     '--ocil-batch-context', 'gradient-summary',
+                     '--ocil-prior', prior, '--ocil-warmup-rounds', '0',
+                     '--ocil-epochs', '1', '--ocil-top-k', '8']
+            saved, _ = self.execute(f'sequential-{prior}', 'decal', extra)
+            self.assertEqual(len(saved['selections'][1]), 4)
+            self.assertEqual(len(set(saved['selections'][1])), 4)
+            self.assertEqual(saved['acquisition_history'][0]['utility_mode'],
+                             'sequential-prefix')
+
     def test_decal_regression_supports_all_priors_and_resume_compatibility(self):
         common = [
             '--nEnd', '14', '--ocil-objective', 'regression',
@@ -599,7 +682,8 @@ class PipelineTests(unittest.TestCase):
                 ('--ocil-target', 'median'),
                 ('--ocil-objective', 'regression')):
             self.assertEqual(command[command.index(flag) + 1], value)
-        self.assertNotIn('--ocil-utility', command)
+        self.assertEqual(command[command.index('--ocil-utility') + 1], 'full-batch-loo')
+        self.assertEqual(command[command.index('--ocil-batch-context') + 1], 'none')
         self.assertNotIn('--ocil-loo-repeats', command)
         self.assertEqual(command[command.index('--trunc') + 1], '10000')
 

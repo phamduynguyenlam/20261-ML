@@ -159,32 +159,91 @@ def compute_full_batch_loo_utilities(
     return utilities
 
 
+@torch.no_grad()
+def compute_sequential_prefix_utilities(
+        batch_embeddings, batch_probabilities, batch_labels,
+        reference_embeddings, reference_probabilities, reference_labels,
+        learning_rate=0.01, head_has_bias=False):
+    """Marginal archive CE reduction along the queried order, with fixed 1/B scale."""
+    batch_size, classes = batch_probabilities.shape
+    if (batch_size < 1 or classes < 2 or len(batch_embeddings) != batch_size
+            or len(batch_labels) != batch_size or len(reference_labels) < 1
+            or len(reference_embeddings) != len(reference_labels)
+            or len(reference_probabilities) != len(reference_labels)
+            or reference_probabilities.shape[1] != classes
+            or batch_embeddings.shape[1] != reference_embeddings.shape[1]):
+        raise ValueError('Invalid sequential-prefix batch/reference dimensions')
+    if not math.isfinite(learning_rate) or learning_rate <= 0:
+        raise ValueError('Virtual learning rate must be finite and positive')
+    tensors = (batch_embeddings, batch_probabilities, reference_embeddings,
+               reference_probabilities)
+    if not all(torch.isfinite(value).all() for value in tensors):
+        raise FloatingPointError('Non-finite sequential-prefix inputs')
+    if ((batch_probabilities < 0).any() or (reference_probabilities < 0).any()
+            or (batch_labels < 0).any() or (batch_labels >= classes).any()
+            or (reference_labels < 0).any() or (reference_labels >= classes).any()):
+        raise ValueError('Invalid sequential-prefix probabilities or labels')
+    device = batch_probabilities.device
+    dtype = torch.float64
+    embeddings = batch_embeddings.to(device=device, dtype=dtype)
+    references = reference_embeddings.to(device=device, dtype=dtype)
+    probabilities = batch_probabilities.to(device=device, dtype=dtype)
+    reference_probabilities = reference_probabilities.to(device=device, dtype=dtype)
+    labels = batch_labels.to(device=device, dtype=torch.long)
+    reference_labels = reference_labels.to(device=device, dtype=torch.long)
+    similarity = references @ embeddings.T
+    if head_has_bias:
+        similarity = similarity + 1
+    residual = probabilities - F.one_hot(labels, num_classes=classes).to(dtype)
+    increments = similarity[:, :, None] * residual[None, :, :]
+    updates = torch.cat((torch.zeros(len(references), 1, classes,
+                                     dtype=dtype, device=device),
+                         increments.cumsum(dim=1)), dim=1)
+    logits = reference_probabilities.clamp_min(torch.finfo(dtype).tiny).log()
+    prefix_logits = logits[:, None, :] - learning_rate * updates / batch_size
+    losses = F.cross_entropy(
+        prefix_logits.permute(1, 0, 2).reshape(-1, classes),
+        reference_labels.repeat(batch_size + 1), reduction='none',
+    ).reshape(batch_size + 1, -1).mean(dim=1)
+    utilities = losses[:-1] - losses[1:]
+    if not torch.isfinite(utilities).all():
+        raise FloatingPointError('Non-finite sequential-prefix utilities')
+    return utilities
+
+
 class ImprovementReplayBuffer:
     VERSION = 'ocil-replay-v1'
 
-    def __init__(self, capacity):
+    def __init__(self, capacity, version=None):
         if capacity < 1:
             raise ValueError('Replay capacity must be positive')
         self.capacity = int(capacity)
+        self.version = version or self.VERSION
         self.entries = deque(maxlen=self.capacity)
 
     def __len__(self):
         return len(self.entries)
 
-    def add(self, features, targets, utilities, round_index):
+    def add(self, features, targets, utilities, round_index, scores=None):
         if features.ndim != 2 or targets.ndim != 1 or utilities.ndim != 1:
             raise ValueError('Replay entries must contain a feature matrix and target vectors')
         if len(features) != len(targets) or len(features) != len(utilities):
             raise ValueError('Replay feature and target batch sizes differ')
         if not torch.isfinite(features).all() or not torch.isfinite(targets).all() or not torch.isfinite(utilities).all():
             raise FloatingPointError('Replay entries must be finite')
-        for feature, target, utility in zip(features, targets, utilities):
-            self.entries.append({
+        if scores is not None and len(scores) != len(features):
+            raise ValueError('Replay scores do not match features')
+        for position, (feature, target, utility) in enumerate(zip(features, targets, utilities)):
+            entry = {
                 'features': feature.detach().cpu().float().clone(),
                 'target': target.detach().cpu().float().clone(),
                 'utility': utility.detach().cpu().float().clone(),
                 'round': int(round_index),
-            })
+            }
+            if scores is not None:
+                entry['position'] = position
+                entry['score'] = float(scores[position])
+            self.entries.append(entry)
 
     def tensors(self):
         if not self.entries:
@@ -196,7 +255,7 @@ class ImprovementReplayBuffer:
 
     def state_dict(self):
         return {
-            'version': self.VERSION,
+            'version': self.version,
             'capacity': self.capacity,
             'entries': [
                 {key: value.clone() if torch.is_tensor(value) else value
@@ -206,19 +265,26 @@ class ImprovementReplayBuffer:
         }
 
     def load_state_dict(self, state):
-        if state.get('version') != self.VERSION or state.get('capacity') != self.capacity:
+        if state.get('version') != self.version or state.get('capacity') != self.capacity:
             raise ValueError('Incompatible improvement replay buffer state')
         entries = state.get('entries')
         if not isinstance(entries, list) or len(entries) > self.capacity:
             raise ValueError('Invalid improvement replay buffer entries')
         restored = deque(maxlen=self.capacity)
         for entry in entries:
-            if set(entry) != {'features', 'target', 'utility', 'round'}:
+            expected = {'features', 'target', 'utility', 'round'}
+            if self.version != self.VERSION:
+                expected |= {'position', 'score'}
+            if set(entry) != expected:
                 raise ValueError('Invalid improvement replay entry')
-            restored.append({
+            item = {
                 'features': torch.as_tensor(entry['features']).detach().cpu().float().clone(),
                 'target': torch.as_tensor(entry['target']).detach().cpu().float().clone(),
                 'utility': torch.as_tensor(entry['utility']).detach().cpu().float().clone(),
                 'round': int(entry['round']),
-            })
+            }
+            if self.version != self.VERSION:
+                item['position'] = int(entry['position'])
+                item['score'] = float(entry['score'])
+            restored.append(item)
         self.entries = restored

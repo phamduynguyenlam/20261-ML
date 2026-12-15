@@ -24,6 +24,24 @@ python -m pip install -r requirements.txt
 ```
 Dataset được tự động tải về thư mục `data/`. Sử dụng `--device auto` để tự động chọn GPU nếu có, hoặc CPU nếu không.
 
+### Theo dõi độ đa dạng của batch
+
+Mỗi round sau khi chọn mẫu, `metrics.csv` ghi `batch_nn_distance_mean`, `batch_nn_distance_median` và `batch_nn_distance_min` cho DECAL, Random, Entropy và các baseline khác. Mỗi giá trị là khoảng cách Euclid tới ảnh gần nhất **trong cùng batch** trên embedding L2-normalized của classifier trước khi train round mới. Round 0 hoặc batch chỉ có một ảnh ghi giá trị trống. So sánh các cột này ở cùng round, seed, model và ngân sách; giá trị nhỏ cho thấy batch có các embedding gần nhau, chưa tự chứng minh ảnh trùng nội dung hay accuracy kém. Các giá trị cũng có trong `acquisition_history.json` của DECAL.
+
+### Neural acquisition với PPO
+
+`--alg acquisition` chọn tuần tự 18 nhãn train và 2 nhãn validation khi dùng `--nQuery 20 --val-per-round 2`. Policy được cập nhật bằng PPO-Clip theo từng bước chọn, tối đa 5 epoch trên cùng trajectory; reward là mức giảm cross-entropy trên tập validation tích lũy. Cấu hình mặc định là `--acq-lr 0.0003 --acq-ppo-epochs 5 --acq-clip-eps 0.1 --acq-target-kl 0.01`. `metrics.csv` và `acquisition_history.json` ghi loss, ratio, clip fraction, KL có điều kiện, entropy chuẩn hóa, gradient norm và số epoch PPO thực chạy. Checkpoint PPO có version riêng; checkpoint acquisition REINFORCE cũ cần chạy lại từ đầu.
+
+### DECAL theo thứ tự chọn trong batch
+
+Chế độ `--ocil-utility sequential-prefix --ocil-batch-context gradient-summary` giữ feature tĩnh từ classifier task ở đầu round, rồi thêm bốn feature theo prefix đã chọn: phần batch đã chọn, cờ có ảnh đã chọn, khoảng cách tới gradient BADGE giả gần nhất và cosine trung bình. Mạng acquisition được chấm lại trước từng lựa chọn mà không cập nhật trọng số. Nhãn thật của batch chỉ được dùng sau query để tính utility theo giảm cross-entropy trên tập train cũ với virtual update cộng dồn, mẫu số cố định bằng kích thước batch. `acquisition_history.json` lưu utility mode, thời gian chấm điểm và AUROC trước update theo từng vị trí (giá trị `null` khi chưa đủ hai lớp target). `full-batch-loo` vẫn là chế độ mặc định và có checkpoint riêng.
+
+Lệnh PowerShell chạy một seed với MNIST, 100 nhãn đầu, batch 20 và tổng ngân sách 1.000 nhãn:
+
+```
+python run.py --data MNIST --model mlp --alg decal --nStart 100 --nQuery 20 --nEnd 1000 --nEmb 128 --trunc 10000 --lr 0.001 --dropout 0.5 --max-epochs 50 --seed 0 --device auto --val-per-round 0 --ocil-utility sequential-prefix --ocil-batch-context gradient-summary --ocil-prior entropy --ocil-target sign --output results/mnist_decal_sequential_seed0
+```
+
 ## 2. Chạy thực nghiệm
 Tên thuật toán trong mã nguồn và CLI là `decal`; các tham số cấu hình hiện giữ tiền tố `--ocil-` để tương thích.
 

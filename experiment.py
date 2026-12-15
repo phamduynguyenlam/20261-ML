@@ -121,6 +121,9 @@ def validate_resume(saved, config, fingerprint):
         saved_config['alg'] = 'decal'
     if saved.get('bandit') is not None or saved_config.get('alg') == 'bandit':
         raise ValueError('Legacy bandit checkpoint is incompatible with neural acquisition; start a new run')
+    if (config.get('alg') == 'acquisition'
+            and saved_config.get('acquisition_version') != config.get('acquisition_version')):
+        raise ValueError('Acquisition checkpoint uses a different policy objective; start a new run')
     legacy_defaults = {'val_per_round': 0, 'acq_hidden': 32, 'acq_lr': 0.001,
                        'acq_temperature': 1.0, 'acq_baseline_decay': 0.9,
                        'ocil_hidden': 32, 'ocil_lr': 0.001, 'ocil_epochs': 10,
@@ -131,7 +134,8 @@ def validate_resume(saved, config, fingerprint):
                        'ocil_use_labeled_distance': 1,
                        'ocil_prior': 'badge', 'ocil_guidance_power': 1.0,
                        'ocil_virtual_lr': 0.01, 'ocil_top_k': 100,
-                       'ocil_objective': 'classification'}
+                       'ocil_objective': 'classification',
+                       'ocil_batch_context': 'none'}
     legacy_defaults['ocil_utility'] = (
         'alignment' if saved_config.get('alg') in ('ocil', 'decal')
         and 'ocil_utility' not in saved_config else 'loo'
