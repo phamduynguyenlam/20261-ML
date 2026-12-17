@@ -96,6 +96,8 @@ def main(argv=None):
                         default=None)
     parser.add_argument('--ocil-batch-context', choices=['none', 'gradient-summary'],
                         default=None)
+    parser.add_argument('--ocil-reference', choices=['archive', 'future'], default='archive')
+    parser.add_argument('--ocil-future-rounds', type=int, default=3)
     opts = parser.parse_args(argv)
     if opts.alg == 'decal-no-classifier' and opts.ocil_objective != 'classification':
         parser.error('DECAL w/o Classifier has no acquisition objective')
@@ -179,6 +181,10 @@ def main(argv=None):
     if ((opts.ocil_utility, opts.ocil_batch_context) not in
             (('full-batch-loo', 'none'), ('sequential-prefix', 'gradient-summary'))):
         parser.error('Invalid --ocil-utility/--ocil-batch-context combination')
+    if opts.ocil_future_rounds < 1:
+        parser.error('--ocil-future-rounds must be positive')
+    if opts.ocil_reference == 'future' and (opts.alg != 'decal' or opts.ocil_utility != 'sequential-prefix'):
+        parser.error('Future reference requires --alg decal --ocil-utility sequential-prefix')
     if (opts.alg == 'decal' and opts.ocil_utility == 'sequential-prefix'
             and (opts.ocil_objective != 'classification' or opts.ocil_target != 'sign')):
         parser.error('Sequential DECAL requires classification and sign targets')
@@ -338,6 +344,8 @@ def main(argv=None):
     args['ocil_top_k'] = opts.ocil_top_k
     args['ocil_utility'] = opts.ocil_utility
     args['ocil_batch_context'] = opts.ocil_batch_context
+    args['ocil_reference'] = opts.ocil_reference
+    args['ocil_future_rounds'] = opts.ocil_future_rounds
     args['ocil_guidance_power'] = opts.ocil_guidance_power
     args['ocil_virtual_lr'] = opts.ocil_virtual_lr
     if opts.max_epochs is not None:
@@ -679,7 +687,9 @@ def main(argv=None):
                     'pre_update_mae', 'pre_update_mse',
                     'regression_training_loss', 'regression_update_skipped',
                     'regression_skipped_update_fraction', 'contribution_seconds',
-                    'scoring_seconds', 'position_pre_update_auroc_mean'):
+                    'scoring_seconds', 'position_pre_update_auroc_mean',
+                    'origin_round', 'target_round', 'future_reference_size',
+                    'pending_target_count'):
                 history[-1][f'ocil_{key}'] = acquisition_details.get(key)
         if policy is not None and rd > 0:
             metrics = dict(reward=reward, baseline_before=policy.baseline, baseline_after=policy.baseline,

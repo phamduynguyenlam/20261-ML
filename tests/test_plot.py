@@ -12,6 +12,28 @@ from scripts.plot_results import display_label
 
 
 class DecalPlotTests(unittest.TestCase):
+    def test_different_final_budgets_can_plot_shared_requested_budget(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for algorithm, end in (('decal', 4), ('rand', 3)):
+                directory = root / algorithm
+                directory.mkdir()
+                (directory / 'config.json').write_text(json.dumps({
+                    'alg': algorithm, 'data': 'MNIST', 'seed': 0,
+                    'model': 'mlp', 'nStart': 2, 'nQuery': 1, 'nEnd': end,
+                }), encoding='utf-8')
+                (directory / 'metrics.csv').write_text(
+                    'round,labels_total,accuracy\n' + ''.join(
+                        f'{i},{i + 2},0.8\n' for i in range(end - 1)), encoding='utf-8')
+            frame, _ = plot.load_decal_comparison(root / 'decal', [root / 'rand'], budget=3)
+            self.assertEqual(set(frame['labels_total']), {2, 3})
+            output = root / 'comparison.pdf'
+            plot.main(['--decal', str(root / 'decal'), '--baselines', str(root / 'rand'),
+                       '--budget', '3', '--output', str(output), '--no-show'])
+            self.assertTrue(output.exists())
+            with self.assertRaisesRegex(ValueError, 'common maximum'):
+                plot.load_decal_comparison(root / 'decal', [root / 'rand'], budget=4)
+
     def test_plot_labels_distinguish_decal_objectives_and_ablation(self):
         self.assertEqual(display_label('decal', 'classification'), 'DECAL')
         self.assertEqual(display_label('decal', 'regression'), 'DECAL (regression)')

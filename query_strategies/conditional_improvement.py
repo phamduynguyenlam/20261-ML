@@ -33,6 +33,12 @@ class ConditionalImprovementStrategy(Strategy):
             raise ValueError(f'Unsupported DECAL objective: {self.objective}')
         self.utility_mode = args.get('ocil_utility', 'full-batch-loo')
         self.batch_context = args.get('ocil_batch_context', 'none')
+        self.reference_mode = args.get('ocil_reference', 'archive')
+        self.future_rounds = int(args.get('ocil_future_rounds', 3))
+        if self.reference_mode not in ('archive', 'future') or self.future_rounds < 1:
+            raise ValueError('Invalid DECAL reference configuration')
+        if self.reference_mode == 'future' and self.utility_mode != 'sequential-prefix':
+            raise ValueError('Future reference requires sequential-prefix utility')
         if ((self.utility_mode, self.batch_context) not in
                 (('full-batch-loo', 'none'),
                  ('sequential-prefix', 'gradient-summary'))):
@@ -43,6 +49,8 @@ class ConditionalImprovementStrategy(Strategy):
             raise ValueError('Sequential DECAL requires classification and sign targets')
         self.version = (self.SEQUENTIAL_VERSION if self.utility_mode == 'sequential-prefix'
                         else self.VERSION)
+        if self.reference_mode == 'future':
+            self.version = 'decal-sequential-future-v1'
         self.target_mode = args.get('ocil_target', 'sign')
         self.warmup_rounds = args['ocil_warmup_rounds']
         self.use_labeled_distance = bool(args['ocil_use_labeled_distance'])
@@ -63,7 +71,8 @@ class ConditionalImprovementStrategy(Strategy):
         )
         self.replay = ImprovementReplayBuffer(
             args['ocil_replay_size'],
-            version=('ocil-replay-sequential-prefix-v1'
+            version=('ocil-replay-sequential-future-v1' if self.reference_mode == 'future'
+                     else 'ocil-replay-sequential-prefix-v1'
                      if self.utility_mode == 'sequential-prefix' else None),
         )
         self.completed_rounds = 0
@@ -71,6 +80,7 @@ class ConditionalImprovementStrategy(Strategy):
         self.regression_round_count = 0
         self.regression_skipped_rounds = 0
         self.pending_snapshot = None
+        self.pending_targets = []
 
     @torch.no_grad()
     def _minimum_cosine_distances(self, embeddings, candidates, labeled_indices):
@@ -484,6 +494,10 @@ class ConditionalImprovementStrategy(Strategy):
             'reference_probabilities': reference_probabilities.detach().clone(),
             'reference_labels': reference_labels.detach().clone(),
         }
+        if self.reference_mode == 'future':
+            self.pending_snapshot.update(pool_indices=indices.copy(),
+                pool_embeddings=embeddings.detach().cpu().clone(),
+                pool_probabilities=probabilities.detach().cpu().clone())
         return selected_indices
 
     def update_improvement_classifier(self):
@@ -524,6 +538,8 @@ class ConditionalImprovementStrategy(Strategy):
         labels = torch.as_tensor(true_labels, dtype=torch.long).reshape(-1)
         if len(labels) != len(queried_indices):
             raise ValueError('Observed labels do not match the queried batch size')
+        if getattr(self, 'reference_mode', 'archive') == 'future':
+            return self._observe_future(queried_indices, labels, round_index)
         contribution_started = time.perf_counter()
         utility_args = (
             self.pending_snapshot['embeddings'],
@@ -710,8 +726,74 @@ class ConditionalImprovementStrategy(Strategy):
         self.completed_rounds += 1
         return details
 
+    def _observe_future(self, queried_indices, labels, round_index):
+        current_round = self.completed_rounds + 1 if round_index is None else int(round_index)
+        completed = []
+        remaining = []
+        for record in self.pending_targets:
+            offsets = np.searchsorted(record['pool_indices'], queried_indices)
+            if (np.any(offsets >= len(record['pool_indices'])) or
+                    not np.array_equal(record['pool_indices'][offsets], queried_indices) or
+                    np.intersect1d(record['indices'], queried_indices).size):
+                raise ValueError('Future reference must be in the origin pool and disjoint from origin batch')
+            record['future_indices'].append(queried_indices.copy())
+            record['future_labels'].append(labels.detach().cpu().clone())
+            if len(record['future_indices']) < self.future_rounds:
+                remaining.append(record)
+                continue
+            future_indices = np.concatenate(record['future_indices'])
+            future_labels = torch.cat(record['future_labels'])
+            if len(np.unique(future_indices)) != len(future_indices):
+                raise ValueError('Duplicate future reference indices')
+            offsets = np.searchsorted(record['pool_indices'], future_indices)
+            started = time.perf_counter()
+            utilities = compute_sequential_prefix_utilities(
+                record['embeddings'], record['probabilities'], record['labels'],
+                record['pool_embeddings'][offsets], record['pool_probabilities'][offsets],
+                future_labels, learning_rate=self.virtual_learning_rate,
+                head_has_bias=record['head_has_bias'])
+            targets = (utilities > 0).float()
+            scores = record['classifier_scores'].numpy()
+            auroc = (float(roc_auc_score(targets.numpy(), scores))
+                     if torch.unique(targets).numel() == 2 else None)
+            self.replay.add(record['features'], targets, utilities, record['origin_round'],
+                            scores=record['classifier_scores'])
+            loss = self.update_improvement_classifier()
+            completed.append(dict(origin_round=record['origin_round'], target_round=current_round,
+                future_reference_size=len(future_labels), positive_fraction=float(targets.mean()),
+                pre_update_auroc=auroc, utility_mean=float(utilities.mean()),
+                utility_std=float(utilities.std(unbiased=False)), classifier_loss=loss,
+                contribution_seconds=time.perf_counter() - started,
+                utilities=utilities.tolist(), targets=targets.tolist(),
+                reference_indices=future_indices.tolist()))
+        snapshot = self.pending_snapshot
+        head = (getattr(self.clf, 'linear', None) or getattr(self.clf, 'classifier', None)
+                or getattr(self.clf, 'lm', None))
+        if not isinstance(head, torch.nn.Linear):
+            raise ValueError('Future DECAL requires a linear classifier head')
+        snapshot.update(origin_round=current_round, labels=labels.detach().cpu().clone(),
+                        head_has_bias=head.bias is not None, future_indices=[], future_labels=[])
+        remaining.append(snapshot)
+        self.pending_targets = remaining
+        self.pending_snapshot = None
+        self.completed_rounds += 1
+        latest = completed[-1] if completed else {}
+        return dict(round=current_round, selected_indices=queried_indices.tolist(),
+                    prior=self.prior, utility_mode=self.utility_mode,
+                    batch_context=self.batch_context, reference_mode='future',
+                    scoring_seconds=snapshot.get('scoring_seconds'),
+                    pending_target_count=len(remaining), completed_targets=completed,
+                    origin_round=latest.get('origin_round'), target_round=latest.get('target_round'),
+                    future_reference_size=latest.get('future_reference_size'),
+                    positive_fraction=latest.get('positive_fraction'),
+                    positive_utility_fraction=latest.get('positive_fraction'),
+                    pre_update_auroc=latest.get('pre_update_auroc'),
+                    utility_mean=latest.get('utility_mean'), utility_std=latest.get('utility_std'),
+                    classifier_loss=latest.get('classifier_loss'),
+                    training_skipped=not completed)
+
     def state_dict(self):
-        return {
+        state = {
             'version': self.version,
             'classifier': {
                 key: value.detach().cpu().clone()
@@ -724,10 +806,18 @@ class ConditionalImprovementStrategy(Strategy):
             'regression_round_count': self.regression_round_count,
             'regression_skipped_rounds': self.regression_skipped_rounds,
         }
+        if self.reference_mode == 'future':
+            state['pending_targets'] = self.pending_targets
+            state['future_rounds'] = self.future_rounds
+        return state
 
     def load_state_dict(self, state):
         if state.get('version') != self.version:
             raise ValueError('Incompatible DECAL checkpoint version')
+        if self.reference_mode == 'future':
+            if 'pending_targets' not in state or state.get('future_rounds') != self.future_rounds:
+                raise ValueError('Incompatible future DECAL target queue')
+            self.pending_targets = state['pending_targets']
         self.improvement_classifier.load_state_dict(state['classifier'])
         self.optimizer.load_state_dict(state['optimizer'])
         self.replay.load_state_dict(state['replay'])

@@ -438,6 +438,45 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(saved['acquisition_history'][0]['utility_mode'],
                              'sequential-prefix')
 
+    def test_future_reference_waits_and_resume_matches(self):
+        common = ['--nEnd', '22', '--nQuery', '4', '--ocil-utility', 'sequential-prefix',
+                  '--ocil-batch-context', 'gradient-summary', '--ocil-reference', 'future',
+                  '--ocil-future-rounds', '2', '--ocil-epochs', '1',
+                  '--ocil-warmup-rounds', '0']
+        full, _ = self.execute('future-full', 'decal', common)
+        first, directory = self.execute('future-resume', 'decal', [*common, '--rounds', '2'])
+        self.assertEqual(len(first['improvement_state']['pending_targets']), 2)
+        self.assertEqual(len(first['improvement_state']['replay']['entries']), 0)
+        resumed, _ = self.execute('future-resume', 'decal',
+                                  [*common, '--resume', str(directory / 'checkpoint.pt')])
+        self.assertEqual(full['selections'], resumed['selections'])
+        self.assertEqual(len(full['improvement_state']['pending_targets']), 2)
+        self.assertEqual(len(full['improvement_state']['replay']['entries']), 8)
+        for key, value in full['improvement_state']['classifier'].items():
+            self.assertTrue(torch.equal(value, resumed['improvement_state']['classifier'][key]))
+        completed = [c for row in full['acquisition_history'] for c in row['completed_targets']]
+        self.assertEqual([(c['origin_round'], c['target_round'], c['future_reference_size'])
+                          for c in completed], [(1, 3, 8), (2, 4, 8)])
+        for item in completed:
+            self.assertTrue(set(item['reference_indices']).isdisjoint(
+                full['selections'][item['origin_round']]))
+        from improvement_classifier import compute_sequential_prefix_utilities
+        record = first['improvement_state']['pending_targets'][0]
+        target = completed[0]
+        indices = np.asarray(target['reference_indices'])
+        positions = np.searchsorted(record['pool_indices'], indices)
+        order = np.random.RandomState(7).permutation(len(self.data[1]))
+        labels = self.data[1][order[indices]]
+        expected = compute_sequential_prefix_utilities(
+            record['embeddings'], record['probabilities'], record['labels'],
+            record['pool_embeddings'][positions], record['pool_probabilities'][positions],
+            labels, learning_rate=0.01, head_has_bias=record['head_has_bias'])
+        torch.testing.assert_close(expected, torch.tensor(target['utilities'], dtype=torch.float64))
+        resumed_completed = [c for row in resumed['acquisition_history'] for c in row['completed_targets']]
+        for a, b in zip(completed, resumed_completed):
+            for key in ('origin_round', 'target_round', 'reference_indices', 'targets', 'utilities'):
+                self.assertEqual(a[key], b[key])
+
     def test_decal_regression_supports_all_priors_and_resume_compatibility(self):
         common = [
             '--nEnd', '14', '--ocil-objective', 'regression',

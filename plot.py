@@ -14,7 +14,7 @@ DEFAULT_RESULTS = [
     Path('results/mnist_ocil_entropy_loo'),
 ]
 CONFIG_KEYS = (
-    'data', 'did', 'model', 'nStart', 'nQuery', 'nEnd', 'rounds', 'trunc',
+    'data', 'did', 'model', 'nStart', 'nQuery', 'trunc',
     'nEmb', 'lr', 'aug', 'max_epochs', 'dropout', 'n_drop',
     'workers', 'rng_protocol',
 )
@@ -43,7 +43,7 @@ EXCLUDED_ALGORITHMS = {'badge'}
 DECAL_ALGORITHMS = {'decal', 'decal-no-classifier'}
 
 
-def load_runs(result_roots, excluded_algorithms=()):
+def load_runs(result_roots, excluded_algorithms=(), budget=None, round_limit=None):
     config_paths = []
     for root in result_roots:
         if root.is_file() and root.name == 'config.json':
@@ -59,8 +59,6 @@ def load_runs(result_roots, excluded_algorithms=()):
     frames = []
     settings = None
     seen_runs = set()
-    expected_rounds = None
-    expected_budgets = None
 
     for config_path in config_paths:
         result_dir = config_path.parent
@@ -102,10 +100,6 @@ def load_runs(result_roots, excluded_algorithms=()):
         if budget_column not in metrics:
             raise ValueError(f'{metrics_path} is missing a labeled-budget column')
         budgets = metrics[budget_column].astype(int).tolist()
-        if expected_rounds is None:
-            expected_rounds, expected_budgets = rounds, budgets
-        elif rounds != expected_rounds or budgets != expected_budgets:
-            raise ValueError('Runs do not cover the same rounds and label budgets')
         accuracy = pd.to_numeric(metrics['accuracy'], errors='raise')
         if not accuracy.between(0, 1).all():
             raise ValueError(f'{metrics_path} contains accuracy outside [0, 1]')
@@ -120,6 +114,21 @@ def load_runs(result_roots, excluded_algorithms=()):
 
     if not frames:
         raise ValueError('No matching result runs found in the results directories')
+    common_budget = min(int(item['labels_total'].max()) for item in frames)
+    if budget is not None:
+        if budget > common_budget:
+            raise ValueError(f'Budget {budget} is not covered by every run (common maximum: {common_budget})')
+        if any(budget not in set(item['labels_total']) for item in frames):
+            raise ValueError(f'Budget {budget} is not a recorded label count in every run')
+        common_budget = budget
+    frames = [item.loc[item['labels_total'] <= common_budget] for item in frames]
+    if round_limit is not None:
+        frames = [item.loc[item['round'] <= round_limit] for item in frames]
+    if any(item.empty for item in frames):
+        raise ValueError('No shared results at the requested budget/round')
+    schedules = [list(zip(item['round'], item['labels_total'])) for item in frames]
+    if any(schedule != schedules[0] for schedule in schedules[1:]):
+        raise ValueError('Runs do not cover the same rounds and label budgets through the requested point')
     frame = pd.concat(frames, ignore_index=True)
     seed_sets = frame.groupby(['algorithm', 'objective'])['seed'].agg(
         lambda values: set(values)
@@ -129,15 +138,18 @@ def load_runs(result_roots, excluded_algorithms=()):
     return frame, settings
 
 
-def load_decal_comparison(decal_root, baseline_roots):
+def load_decal_comparison(decal_root, baseline_roots, budget=None, round_limit=None):
+    decal_roots = [decal_root] if isinstance(decal_root, Path) else decal_root
     decal_frame, settings = load_runs(
-        [decal_root],
+        decal_roots,
         excluded_algorithms=set(ALGORITHM_LABELS) - DECAL_ALGORITHMS,
+        budget=budget, round_limit=round_limit,
     )
     if not set(decal_frame['algorithm']).issubset(DECAL_ALGORITHMS):
         raise ValueError('The DECAL results directory must contain DECAL runs')
     baseline_frame, baseline_settings = load_runs(
-        baseline_roots, excluded_algorithms=DECAL_ALGORITHMS
+        baseline_roots, excluded_algorithms=DECAL_ALGORITHMS,
+        budget=budget, round_limit=round_limit,
     )
     if settings != baseline_settings:
         raise ValueError('DECAL and baseline runs have different configurations')
@@ -151,8 +163,12 @@ def load_decal_comparison(decal_root, baseline_roots):
             .tolist()
         )
 
+    shared_max = min(int(decal_frame['labels_total'].max()),
+                     int(baseline_frame['labels_total'].max()))
+    decal_frame = decal_frame.loc[decal_frame['labels_total'] <= shared_max]
+    baseline_frame = baseline_frame.loc[baseline_frame['labels_total'] <= shared_max]
     if schedule(decal_frame) != schedule(baseline_frame):
-        raise ValueError('DECAL and baseline runs have different budgets')
+        raise ValueError('DECAL and baseline runs have different budgets through the requested point')
 
     frame = pd.concat([decal_frame, baseline_frame], ignore_index=True)
     seed_sets = frame.groupby(['algorithm', 'objective'])['seed'].agg(
@@ -178,8 +194,8 @@ def main(argv=None):
         help='result directories or run directories (default: comparable MNIST runs)',
     )
     parser.add_argument(
-        '--decal', type=Path,
-        help='DECAL result root to compare with non-DECAL baselines',
+        '--decal', nargs='+', type=Path,
+        help='one or more DECAL result roots to compare with baselines',
     )
     parser.add_argument(
         '--baselines', nargs='+', type=Path,
@@ -198,9 +214,13 @@ def main(argv=None):
         '--round', type=int, default=None, metavar='N',
         help='plot from round 0 through round N only',
     )
+    parser.add_argument('--budget', type=int, default=None, metavar='N',
+                        help='plot through N total labels; all runs must reach N')
     args = parser.parse_args(argv)
     if args.round is not None and args.round < 0:
         parser.error('--round must be nonnegative')
+    if args.budget is not None and args.budget < 1:
+        parser.error('--budget must be positive')
     explicit_comparison = args.decal is not None or args.baselines is not None
     if explicit_comparison and (args.decal is None or args.baselines is None):
         parser.error('--decal and --baselines must be provided together')
@@ -208,15 +228,13 @@ def main(argv=None):
         parser.error('Use either positional result roots or --decal/--baselines')
     try:
         if explicit_comparison:
-            frame, settings = load_decal_comparison(args.decal, args.baselines)
+            frame, settings = load_decal_comparison(args.decal, args.baselines,
+                                                     args.budget, args.round)
         else:
-            frame, settings = load_runs(args.results or DEFAULT_RESULTS)
+            frame, settings = load_runs(args.results or DEFAULT_RESULTS,
+                                        budget=args.budget, round_limit=args.round)
     except (OSError, ValueError, json.JSONDecodeError) as error:
         parser.error(str(error))
-    if args.round is not None:
-        frame = frame.loc[frame['round'] <= args.round]
-        if frame.empty:
-            parser.error(f'No results found at or before round {args.round}')
     frame = frame.loc[~frame['algorithm'].isin(EXCLUDED_ALGORITHMS)]
     if explicit_comparison and not (set(frame['algorithm']) - DECAL_ALGORITHMS):
         parser.error('No plottable non-DECAL baselines were found')
@@ -256,7 +274,7 @@ def main(argv=None):
     y_min, y_max = accuracy_axis_limits(summary)
     ax.set(
         title=(f"{settings['data']} test accuracy by acquisition round"
-               if args.round is None else
+               if args.round is None and args.budget is None else
                f"{settings['data']} test accuracy through budget {last_budget}"),
         xlabel='Acquisition round (round 0 is the initial labeled set)',
         ylabel='Test accuracy (%) — mean ± std across seeds',

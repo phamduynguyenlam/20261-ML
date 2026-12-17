@@ -26,6 +26,8 @@ Dataset được tự động tải về thư mục `data/`. Sử dụng `--devi
 
 ### Theo dõi độ đa dạng của batch
 
+Khi các run kết thúc ở ngân sách khác nhau, dùng `plot.py --budget 500` để vẽ tới cùng mốc 500 nhãn. Ví dụ: `python plot.py --decal results/mnist_decal_sequential_seed0 results/mnist_decal_sequential --baselines results/overnight --budget 500 --output results/compare_budget500.pdf --no-show`. Tham số `--budget` chỉ cắt biểu đồ ở mốc đã có trong mọi run; nếu một run chưa tới mốc yêu cầu, script báo lỗi.
+
 Mỗi round sau khi chọn mẫu, `metrics.csv` ghi `batch_nn_distance_mean`, `batch_nn_distance_median` và `batch_nn_distance_min` cho DECAL, Random, Entropy và các baseline khác. Mỗi giá trị là khoảng cách Euclid tới ảnh gần nhất **trong cùng batch** trên embedding L2-normalized của classifier trước khi train round mới. Round 0 hoặc batch chỉ có một ảnh ghi giá trị trống. So sánh các cột này ở cùng round, seed, model và ngân sách; giá trị nhỏ cho thấy batch có các embedding gần nhau, chưa tự chứng minh ảnh trùng nội dung hay accuracy kém. Các giá trị cũng có trong `acquisition_history.json` của DECAL.
 
 ### Neural acquisition với PPO
@@ -33,6 +35,8 @@ Mỗi round sau khi chọn mẫu, `metrics.csv` ghi `batch_nn_distance_mean`, `b
 `--alg acquisition` chọn tuần tự 18 nhãn train và 2 nhãn validation khi dùng `--nQuery 20 --val-per-round 2`. Policy được cập nhật bằng PPO-Clip theo từng bước chọn, tối đa 5 epoch trên cùng trajectory; reward là mức giảm cross-entropy trên tập validation tích lũy. Cấu hình mặc định là `--acq-lr 0.0003 --acq-ppo-epochs 5 --acq-clip-eps 0.1 --acq-target-kl 0.01`. `metrics.csv` và `acquisition_history.json` ghi loss, ratio, clip fraction, KL có điều kiện, entropy chuẩn hóa, gradient norm và số epoch PPO thực chạy. Checkpoint PPO có version riêng; checkpoint acquisition REINFORCE cũ cần chạy lại từ đầu.
 
 ### DECAL theo thứ tự chọn trong batch
+
+Thêm `--ocil-reference future --ocil-future-rounds 3` để tính target sau khi nhận ba batch tiếp theo, dùng embedding và xác suất được lưu tại round gốc. `acquisition_history.json` ghi `completed_targets` với round gốc, round tạo target, kích thước reference, AUROC tính từ score đã lưu và target. Các batch cuối chưa đủ ba round nằm trong checkpoint và chỉ được xử lý khi chạy tiếp. Feature prefix vẫn dùng pseudo-gradient; utility dùng nhãn thật sau query. Hai tham số được lưu trong config và kiểm tra khi resume.
 
 Chế độ `--ocil-utility sequential-prefix --ocil-batch-context gradient-summary` giữ feature tĩnh từ classifier task ở đầu round, rồi thêm bốn feature theo prefix đã chọn: phần batch đã chọn, cờ có ảnh đã chọn, khoảng cách tới gradient BADGE giả gần nhất và cosine trung bình. Mạng acquisition được chấm lại trước từng lựa chọn mà không cập nhật trọng số. Nhãn thật của batch chỉ được dùng sau query để tính utility theo giảm cross-entropy trên tập train cũ với virtual update cộng dồn, mẫu số cố định bằng kích thước batch. `acquisition_history.json` lưu utility mode, thời gian chấm điểm và AUROC trước update theo từng vị trí (giá trị `null` khi chưa đủ hai lớp target). `full-batch-loo` vẫn là chế độ mặc định và có checkpoint riêng.
 
