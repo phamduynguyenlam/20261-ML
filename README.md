@@ -1,6 +1,11 @@
 # Data-Efficient Counterfactual Acquisition Learning (DECAL)
 **Bài tập lớn Nhập môn Học máy và Khai phá dữ liệu – IT3190**
 
+Pilot kiểm tra đề xuất thay hai mẫu cùng lúc trong batch entropy: xem
+[`scripts/pairwise_swap_pilot.md`](scripts/pairwise_swap_pilot.md). Pilot đo
+lợi ích và tương tác bằng head ridge trên embedding cố định của model trong repo;
+chưa phải thí nghiệm accuracy active learning đầy đủ.
+
 ## Thành viên nhóm
 
 | Họ và tên | MSSV |
