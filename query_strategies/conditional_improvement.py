@@ -34,6 +34,10 @@ class ConditionalImprovementStrategy(Strategy):
         self.utility_mode = args.get('ocil_utility', 'full-batch-loo')
         self.batch_context = args.get('ocil_batch_context', 'none')
         self.reference_mode = args.get('ocil_reference', 'archive')
+        self.observe_per_query = args.get('ocil_observe_per_query', False)
+        if self.observe_per_query and (self.reference_mode != 'archive' or
+                                       self.utility_mode != 'sequential-prefix'):
+            raise ValueError('Per-query oracle requires sequential-prefix archive')
         self.future_rounds = int(args.get('ocil_future_rounds', 3))
         self.history_states = int(args.get('ocil_history_states', 3))
         if self.reference_mode not in ('archive', 'future', 'historical-cross') or self.future_rounds < 1 or self.history_states < 1:
@@ -54,6 +58,8 @@ class ConditionalImprovementStrategy(Strategy):
             self.version = 'decal-sequential-future-v1'
         elif self.reference_mode == 'historical-cross':
             self.version = 'decal-sequential-historical-cross-v1'
+        if self.observe_per_query:
+            self.version = 'decal-sequential-per-query-oracle-v1'
         self.target_mode = args.get('ocil_target', 'sign')
         self.warmup_rounds = args['ocil_warmup_rounds']
         self.use_labeled_distance = bool(args['ocil_use_labeled_distance'])
@@ -74,7 +80,8 @@ class ConditionalImprovementStrategy(Strategy):
         )
         self.replay = ImprovementReplayBuffer(
             args['ocil_replay_size'],
-            version=('ocil-replay-historical-cross-v1' if self.reference_mode == 'historical-cross'
+            version=('ocil-replay-per-query-oracle-v1' if self.observe_per_query
+                     else 'ocil-replay-historical-cross-v1' if self.reference_mode == 'historical-cross'
                      else 'ocil-replay-sequential-future-v1' if self.reference_mode == 'future'
                      else 'ocil-replay-sequential-prefix-v1'
                      if self.utility_mode == 'sequential-prefix' else None),
@@ -331,7 +338,8 @@ class ConditionalImprovementStrategy(Strategy):
         return torch.cat((static_features, context), dim=1)
 
     @torch.no_grad()
-    def _select_sequential(self, static_features, embeddings, probabilities, n, guided):
+    def _select_sequential(self, static_features, embeddings, probabilities, n, guided,
+                           oracle=None, pool_indices=None):
         count = len(static_features)
         entropy = -torch.special.xlogy(probabilities, probabilities).sum(1).numpy()
         pseudo_labels = probabilities.argmax(dim=1)
@@ -346,6 +354,7 @@ class ConditionalImprovementStrategy(Strategy):
         badge_min_squared = np.full(count, np.inf)
         selected, selected_features, selected_scores, selected_outputs = [], [], [], []
         roles = []
+        observed_labels = []
         scoring_seconds = 0.0
         candidate_pool_size = (min(self.top_k, count)
                                if self.prior == 'entropy-topk' and guided else count)
@@ -407,14 +416,24 @@ class ConditionalImprovementStrategy(Strategy):
             selected_outputs.append(float(outputs[chosen].cpu()))
             selected.append(chosen)
             roles.append(role)
-            cosine = ((residual_unit @ residual_unit[chosen]) *
+            selected_residual = residual[chosen]
+            if oracle is not None:
+                label = int(oracle(int(pool_indices[chosen])))
+                if not 0 <= label < probabilities.shape[1]:
+                    raise ValueError('Oracle label outside class range')
+                observed_labels.append(label)
+                selected_residual = probabilities[chosen].clone()
+                selected_residual[label] -= 1
+            selected_unit = F.normalize(selected_residual, dim=0)
+            cosine = ((residual_unit @ selected_unit) *
                       (embedding_unit @ embedding_unit[chosen])).clamp(-1, 1)
             max_cosine = torch.maximum(max_cosine, cosine)
             sum_cosine += cosine
             if self.prior == 'badge':
-                dot = ((residual @ residual[chosen]) *
+                dot = ((residual @ selected_residual) *
                        (embeddings @ embeddings[chosen])).numpy()
-                squared = gradient_norm_squared + gradient_norm_squared[chosen] - 2 * dot
+                selected_norm = float(selected_residual.square().sum() * embeddings[chosen].square().sum())
+                squared = gradient_norm_squared + selected_norm - 2 * dot
                 badge_min_squared = np.minimum(badge_min_squared, np.maximum(squared, 0))
         return np.asarray(selected, dtype=np.int64), {
             'features': torch.stack(selected_features),
@@ -424,6 +443,7 @@ class ConditionalImprovementStrategy(Strategy):
             'selection_roles': (np.asarray(roles, dtype='<U12')
                                 if self.prior == 'entropy-topk' else None),
             'scoring_seconds': scoring_seconds,
+            'observed_labels': observed_labels,
         }
 
     def _scores_from_outputs(self, outputs):
@@ -444,7 +464,9 @@ class ConditionalImprovementStrategy(Strategy):
         return float(value) if np.isfinite(value) else None
 
     @torch.no_grad()
-    def query(self, n):
+    def query(self, n, oracle=None):
+        if self.observe_per_query != (oracle is not None):
+            raise ValueError('Oracle callback must match observe-per-query mode')
         if n < 0 or n > int((~self.idxs_lb).sum()):
             raise ValueError('Invalid query size')
         if n == 0:
@@ -459,6 +481,7 @@ class ConditionalImprovementStrategy(Strategy):
         if self.utility_mode == 'sequential-prefix':
             selected_offsets, selection_details = self._select_sequential(
                 features, embeddings, probabilities, n, guided,
+                oracle=oracle, pool_indices=indices,
             )
             selected_features = selection_details.pop('features')
             selected_scores = selection_details.pop('guidance_scores')
@@ -558,6 +581,8 @@ class ConditionalImprovementStrategy(Strategy):
         labels = torch.as_tensor(true_labels, dtype=torch.long).reshape(-1)
         if len(labels) != len(queried_indices):
             raise ValueError('Observed labels do not match the queried batch size')
+        if getattr(self, 'observe_per_query', False) and labels.tolist() != self.pending_snapshot['observed_labels']:
+            raise ValueError('End-of-round labels differ from per-query oracle')
         if getattr(self, 'reference_mode', 'archive') == 'future':
             return self._observe_future(queried_indices, labels, round_index)
         if getattr(self, 'reference_mode', 'archive') == 'historical-cross':
@@ -603,6 +628,7 @@ class ConditionalImprovementStrategy(Strategy):
             'prior': self.prior,
             'utility_mode': self.utility_mode,
             'batch_context': getattr(self, 'batch_context', 'none'),
+            'observe_per_query': getattr(self, 'observe_per_query', False),
             'scoring_seconds': self.pending_snapshot.get('scoring_seconds'),
             'position_pre_update_auroc': None,
             'target_mode': self.target_mode,

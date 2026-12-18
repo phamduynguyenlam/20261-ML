@@ -136,7 +136,8 @@ def validate_resume(saved, config, fingerprint):
                        'ocil_virtual_lr': 0.01, 'ocil_top_k': 100,
                        'ocil_objective': 'classification',
                        'ocil_batch_context': 'none', 'ocil_reference': 'archive',
-                       'ocil_future_rounds': 3, 'ocil_history_states': 3}
+                       'ocil_future_rounds': 3, 'ocil_history_states': 3,
+                       'ocil_observe_per_query': False}
     legacy_defaults['ocil_utility'] = (
         'alignment' if saved_config.get('alg') in ('ocil', 'decal')
         and 'ocil_utility' not in saved_config else 'loo'

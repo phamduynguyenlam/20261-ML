@@ -99,6 +99,7 @@ def main(argv=None):
     parser.add_argument('--ocil-reference', choices=['archive', 'future', 'historical-cross'], default='archive')
     parser.add_argument('--ocil-future-rounds', type=int, default=3)
     parser.add_argument('--ocil-history-states', type=int, default=3)
+    parser.add_argument('--ocil-observe-per-query', action='store_true')
     opts = parser.parse_args(argv)
     if opts.alg == 'decal-no-classifier' and opts.ocil_objective != 'classification':
         parser.error('DECAL w/o Classifier has no acquisition objective')
@@ -186,6 +187,9 @@ def main(argv=None):
         parser.error('--ocil-future-rounds must be positive')
     if opts.ocil_history_states < 1:
         parser.error('--ocil-history-states must be positive')
+    if opts.ocil_observe_per_query and (opts.alg != 'decal' or
+            opts.ocil_utility != 'sequential-prefix' or opts.ocil_reference != 'archive'):
+        parser.error('--ocil-observe-per-query requires DECAL sequential-prefix archive')
     if opts.ocil_reference == 'future' and (opts.alg != 'decal' or opts.ocil_utility != 'sequential-prefix'):
         parser.error('Future reference requires --alg decal --ocil-utility sequential-prefix')
     if opts.ocil_reference == 'historical-cross' and (opts.alg != 'decal' or opts.ocil_utility != 'sequential-prefix'):
@@ -352,6 +356,7 @@ def main(argv=None):
     args['ocil_reference'] = opts.ocil_reference
     args['ocil_future_rounds'] = opts.ocil_future_rounds
     args['ocil_history_states'] = opts.ocil_history_states
+    args['ocil_observe_per_query'] = opts.ocil_observe_per_query
     args['ocil_guidance_power'] = opts.ocil_guidance_power
     args['ocil_virtual_lr'] = opts.ocil_virtual_lr
     if opts.max_epochs is not None:
@@ -572,14 +577,25 @@ def main(argv=None):
                 if n <= 0:
                     break
                 with acquisition_rng(opts.seed, rd):
-                    q_idxs = validate_query(strategy.query(n), n, idxs_lb)
+                    oracle_labels = {}
+                    def oracle(index):
+                        if index < 0 or index >= len(idxs_lb) or idxs_lb[index] or index in oracle_labels:
+                            raise ValueError('Oracle queried an invalid or already labeled index')
+                        oracle_labels[index] = int(Y_pool[index])
+                        return oracle_labels[index]
+                    proposed = (strategy.query(n, oracle=oracle)
+                                if opts.ocil_observe_per_query else strategy.query(n))
+                    q_idxs = validate_query(proposed, n, idxs_lb)
+                    if opts.ocil_observe_per_query and set(q_idxs.tolist()) != set(oracle_labels):
+                        raise ValueError('Oracle queries do not match selected batch')
                 idxs_lb[q_idxs] = True
                 selected_original_indices = q_idxs.copy()
                 if improvement_state is not None:
                     update_started = time.perf_counter()
                     with acquisition_rng(opts.seed, rd * 16 + 11):
                         acquisition_details = strategy.observe(
-                            q_idxs, torch.as_tensor(Y_pool)[q_idxs], round_index=rd
+                            q_idxs, (torch.tensor([oracle_labels[int(i)] for i in q_idxs])
+                                     if opts.ocil_observe_per_query else torch.as_tensor(Y_pool)[q_idxs]), round_index=rd
                         )
                     improvement_update_seconds = time.perf_counter() - update_started
                 elif strategy_state is not None:

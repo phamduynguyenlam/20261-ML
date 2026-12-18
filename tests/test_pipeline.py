@@ -26,6 +26,74 @@ torch.set_num_threads(1)
 
 
 class PipelineTests(unittest.TestCase):
+    def test_per_query_oracle_context_privacy_and_resume(self):
+        from query_strategies.conditional_improvement import ConditionalImprovementStrategy
+        common = ['--nEnd', '14', '--ocil-utility', 'sequential-prefix',
+                  '--ocil-reference', 'archive', '--ocil-observe-per-query',
+                  '--ocil-epochs', '1', '--ocil-warmup-rounds', '0']
+        original_query = ConditionalImprovementStrategy.query
+        checked = []
+        def inspect(strategy, n, oracle=None):
+            import copy
+            parameters = [p.detach().clone() for p in strategy.clf.parameters()]
+            learner = [p.detach().clone() for p in strategy.improvement_classifier.parameters()]
+            # Repeat the same trajectory RNG; change only the first revealed label.
+            rng = torch.get_rng_state()
+            numpy_rng = np.random.get_state()
+            captured = []
+            handle = strategy.improvement_classifier.register_forward_pre_hook(
+                lambda _, args: captured.append(args[0].detach().cpu().clone()))
+            calls = []
+            def alternate(index):
+                calls.append(index)
+                return 0
+            original_query(strategy, n, oracle=alternate)
+            first_contexts = captured[:]
+            captured.clear()
+            torch.set_rng_state(rng)
+            np.random.set_state(numpy_rng)
+            alternate_calls = []
+            def alternate_two(index):
+                alternate_calls.append(index)
+                return 1 if len(alternate_calls) == 1 else 0
+            original_query(strategy, n, oracle=alternate_two)
+            self.assertEqual(calls[0], alternate_calls[0])
+            torch.testing.assert_close(first_contexts[0], captured[0])
+            self.assertFalse(torch.allclose(first_contexts[1][:, -2:], captured[1][:, -2:]))
+            handle.remove()
+            torch.set_rng_state(rng)
+            np.random.set_state(numpy_rng)
+            asked = []
+            def recording_oracle(index):
+                self.assertNotIn(index, asked)
+                asked.append(index)
+                return oracle(index)
+            # All unread labels are poisoned: selection must rely on the callback.
+            old_y = strategy.Y
+            strategy.Y = copy.deepcopy(old_y)
+            strategy.Y[~strategy.idxs_lb] = -999
+            selected = original_query(strategy, n, oracle=recording_oracle)
+            strategy.Y = old_y
+            self.assertEqual(asked, selected.tolist())
+            self.assertEqual(len(asked), n)
+            self.assertTrue(all(torch.equal(a, b) for a, b in zip(parameters, strategy.clf.parameters())))
+            self.assertTrue(all(torch.equal(a, b) for a, b in zip(learner, strategy.improvement_classifier.parameters())))
+            checked.append(True)
+            return selected
+        with patch.object(ConditionalImprovementStrategy, 'query', inspect):
+            full, _ = self.execute('oracle-full', 'decal', common)
+        first, directory = self.execute('oracle-resume', 'decal', [*common, '--rounds', '1'])
+        resumed, _ = self.execute('oracle-resume', 'decal',
+                                  [*common, '--resume', str(directory / 'checkpoint.pt')])
+        self.assertTrue(checked)
+        self.assertEqual(full['selections'], resumed['selections'])
+        self.assertEqual(full['history'][-1]['labels_total'], 14)
+        for key, value in full['model'].items():
+            self.assertTrue(torch.equal(value, resumed['model'][key]))
+        for key, value in full['improvement_state']['classifier'].items():
+            self.assertTrue(torch.equal(value, resumed['improvement_state']['classifier'][key]))
+        self.assertEqual(first['improvement_state']['version'], 'decal-sequential-per-query-oracle-v1')
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)

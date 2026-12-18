@@ -36,6 +36,14 @@ Mỗi round sau khi chọn mẫu, `metrics.csv` ghi `batch_nn_distance_mean`, `b
 
 ### DECAL theo thứ tự chọn trong batch
 
+Biến thể `--ocil-observe-per-query` chỉ dùng với `--ocil-utility sequential-prefix --ocil-reference archive`. Đây là giao thức oracle phản hồi từng ảnh: chọn ảnh, nhận nhãn thật, cập nhật gradient của prefix bằng nhãn vừa nhận, rồi chọn ảnh tiếp theo. Các ứng viên chưa query vẫn dùng gradient theo nhãn giả. Task model và acquisition classifier giữ nguyên trọng số trong round; cuối round mới tính utility và train như thường. Feature trong replay được lưu đúng lúc chọn. Mỗi ảnh nhận nhãn một lần và chiếm một đơn vị ngân sách. Biến thể có checkpoint/replay riêng, không resume từ bản batch query song song. So sánh accuracy với baseline batch song song cần ghi rõ khác biệt về thời điểm oracle phản hồi.
+
+Lệnh PowerShell thử một seed:
+
+```
+python run.py --data MNIST --model mlp --alg decal --nStart 100 --nQuery 20 --nEnd 1000 --trunc 10000 --nEmb 128 --lr 0.001 --dropout 0.5 --max-epochs 50 --ocil-utility sequential-prefix --ocil-batch-context gradient-summary --ocil-reference archive --ocil-observe-per-query --ocil-prior entropy --ocil-target sign --seed 0 --device auto --output results/mnist_decal_per_query_seed0
+```
+
 Thêm `--ocil-reference future --ocil-future-rounds 3` để tính target sau khi nhận ba batch tiếp theo, dùng embedding và xác suất được lưu tại round gốc. `acquisition_history.json` ghi `completed_targets` với round gốc, round tạo target, kích thước reference, AUROC tính từ score đã lưu và target. Các batch cuối chưa đủ ba round nằm trong checkpoint và chỉ được xử lý khi chạy tiếp. Feature prefix vẫn dùng pseudo-gradient; utility dùng nhãn thật sau query. Hai tham số được lưu trong config và kiểm tra khi resume.
 
 Chế độ `--ocil-reference historical-cross --ocil-history-states 3` dùng batch mới để tạo target dưới tối đa ba snapshot cũ, từ round `r-2` trở về trước. Reference gồm các batch đã gán nhãn sau snapshot nhưng trước query hiện tại. Mỗi snapshot lưu feature, embedding, xác suất và acquisition classifier của thời điểm đó; nhãn của batch mới chỉ được dùng sau query. Mạng acquisition update một lần sau khi thêm target của tất cả snapshot. `acquisition_history.json` ghi từng `state_round`, `query_round`, `reference_size`, tỷ lệ target dương, utility, AUROC và thời gian tạo target.

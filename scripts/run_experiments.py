@@ -67,10 +67,14 @@ def main():
     parser.add_argument('--ocil-reference', choices=['archive', 'future', 'historical-cross'], default='archive')
     parser.add_argument('--ocil-future-rounds', type=int, default=3)
     parser.add_argument('--ocil-history-states', type=int, default=3)
+    parser.add_argument('--ocil-observe-per-query', action='store_true')
     parser.add_argument('--path', type=Path, default=Path('data'))
     parser.add_argument('--output', type=Path, default=Path('results'))
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()
+    if args.ocil_observe_per_query and (args.ocil_utility != 'sequential-prefix' or
+            args.ocil_reference != 'archive' or any(a != 'decal' for a in args.algorithms)):
+        parser.error('--ocil-observe-per-query requires DECAL sequential-prefix archive')
     if args.ocil_batch_context is None:
         args.ocil_batch_context = ('gradient-summary'
                                    if args.ocil_utility == 'sequential-prefix' else 'none')
@@ -185,6 +189,8 @@ def main():
                        '--ocil-future-rounds', str(args.ocil_future_rounds),
                        '--ocil-history-states', str(args.ocil_history_states),
                        '--path', str(args.path.resolve()), '--output', str(output)]
+            if args.ocil_observe_per_query:
+                command.append('--ocil-observe-per-query')
             for flag, value in (
                     ('--ocil-prior', args.ocil_prior),
                     ('--ocil-guidance-power', args.ocil_guidance_power),
