@@ -64,8 +64,9 @@ def main():
                         default='full-batch-loo')
     parser.add_argument('--ocil-batch-context', choices=['none', 'gradient-summary'],
                         default=None)
-    parser.add_argument('--ocil-reference', choices=['archive', 'future'], default='archive')
+    parser.add_argument('--ocil-reference', choices=['archive', 'future', 'historical-cross'], default='archive')
     parser.add_argument('--ocil-future-rounds', type=int, default=3)
+    parser.add_argument('--ocil-history-states', type=int, default=3)
     parser.add_argument('--path', type=Path, default=Path('data'))
     parser.add_argument('--output', type=Path, default=Path('results'))
     parser.add_argument('--resume', action='store_true')
@@ -76,6 +77,9 @@ def main():
     if args.ocil_future_rounds < 1 or (args.ocil_reference == 'future' and
             (args.ocil_utility != 'sequential-prefix' or any(a != 'decal' for a in args.algorithms))):
         parser.error('Future reference requires DECAL sequential-prefix and positive future rounds')
+    if args.ocil_history_states < 1 or (args.ocil_reference == 'historical-cross' and
+            (args.ocil_utility != 'sequential-prefix' or any(a != 'decal' for a in args.algorithms))):
+        parser.error('Historical reference requires DECAL sequential-prefix and positive history states')
     if ((args.ocil_utility, args.ocil_batch_context) not in
             (('full-batch-loo', 'none'), ('sequential-prefix', 'gradient-summary'))):
         parser.error('Invalid --ocil-utility/--ocil-batch-context combination')
@@ -179,6 +183,7 @@ def main():
                        '--ocil-batch-context', args.ocil_batch_context,
                        '--ocil-reference', args.ocil_reference,
                        '--ocil-future-rounds', str(args.ocil_future_rounds),
+                       '--ocil-history-states', str(args.ocil_history_states),
                        '--path', str(args.path.resolve()), '--output', str(output)]
             for flag, value in (
                     ('--ocil-prior', args.ocil_prior),

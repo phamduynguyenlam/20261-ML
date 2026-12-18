@@ -35,10 +35,11 @@ class ConditionalImprovementStrategy(Strategy):
         self.batch_context = args.get('ocil_batch_context', 'none')
         self.reference_mode = args.get('ocil_reference', 'archive')
         self.future_rounds = int(args.get('ocil_future_rounds', 3))
-        if self.reference_mode not in ('archive', 'future') or self.future_rounds < 1:
+        self.history_states = int(args.get('ocil_history_states', 3))
+        if self.reference_mode not in ('archive', 'future', 'historical-cross') or self.future_rounds < 1 or self.history_states < 1:
             raise ValueError('Invalid DECAL reference configuration')
-        if self.reference_mode == 'future' and self.utility_mode != 'sequential-prefix':
-            raise ValueError('Future reference requires sequential-prefix utility')
+        if self.reference_mode != 'archive' and self.utility_mode != 'sequential-prefix':
+            raise ValueError('Alternative reference requires sequential-prefix utility')
         if ((self.utility_mode, self.batch_context) not in
                 (('full-batch-loo', 'none'),
                  ('sequential-prefix', 'gradient-summary'))):
@@ -51,6 +52,8 @@ class ConditionalImprovementStrategy(Strategy):
                         else self.VERSION)
         if self.reference_mode == 'future':
             self.version = 'decal-sequential-future-v1'
+        elif self.reference_mode == 'historical-cross':
+            self.version = 'decal-sequential-historical-cross-v1'
         self.target_mode = args.get('ocil_target', 'sign')
         self.warmup_rounds = args['ocil_warmup_rounds']
         self.use_labeled_distance = bool(args['ocil_use_labeled_distance'])
@@ -71,7 +74,8 @@ class ConditionalImprovementStrategy(Strategy):
         )
         self.replay = ImprovementReplayBuffer(
             args['ocil_replay_size'],
-            version=('ocil-replay-sequential-future-v1' if self.reference_mode == 'future'
+            version=('ocil-replay-historical-cross-v1' if self.reference_mode == 'historical-cross'
+                     else 'ocil-replay-sequential-future-v1' if self.reference_mode == 'future'
                      else 'ocil-replay-sequential-prefix-v1'
                      if self.utility_mode == 'sequential-prefix' else None),
         )
@@ -81,6 +85,9 @@ class ConditionalImprovementStrategy(Strategy):
         self.regression_skipped_rounds = 0
         self.pending_snapshot = None
         self.pending_targets = []
+        self.historical_snapshots = []
+        self.revealed_batches = []
+        self._latest_full_outputs = None
 
     @torch.no_grad()
     def _minimum_cosine_distances(self, embeddings, candidates, labeled_indices):
@@ -109,6 +116,8 @@ class ConditionalImprovementStrategy(Strategy):
         )
         embeddings = embeddings.detach().float()
         probabilities = probabilities.detach().float()
+        if self.reference_mode == 'historical-cross':
+            self._latest_full_outputs = (embeddings.clone(), probabilities.clone())
         if (not torch.isfinite(embeddings).all()
                 or not torch.isfinite(probabilities).all()):
             raise FloatingPointError('Non-finite classifier features for DECAL')
@@ -498,6 +507,17 @@ class ConditionalImprovementStrategy(Strategy):
             self.pending_snapshot.update(pool_indices=indices.copy(),
                 pool_embeddings=embeddings.detach().cpu().clone(),
                 pool_probabilities=probabilities.detach().cpu().clone())
+        elif self.reference_mode == 'historical-cross':
+            full_embeddings, full_probabilities = self._latest_full_outputs
+            self.pending_snapshot.update(pool_indices=indices.copy(),
+                pool_static_features=features.detach().cpu().clone(),
+                pool_embeddings=embeddings.detach().cpu().clone(),
+                pool_probabilities=probabilities.detach().cpu().clone(),
+                labeled_indices=np.flatnonzero(self.idxs_lb).copy())
+            self.pending_snapshot['acquisition_classifier'] = {
+                key: value.detach().cpu().clone()
+                for key, value in self.improvement_classifier.state_dict().items()}
+            self._latest_full_outputs = None
         return selected_indices
 
     def update_improvement_classifier(self):
@@ -540,6 +560,8 @@ class ConditionalImprovementStrategy(Strategy):
             raise ValueError('Observed labels do not match the queried batch size')
         if getattr(self, 'reference_mode', 'archive') == 'future':
             return self._observe_future(queried_indices, labels, round_index)
+        if getattr(self, 'reference_mode', 'archive') == 'historical-cross':
+            return self._observe_historical_cross(queried_indices, labels, round_index)
         contribution_started = time.perf_counter()
         utility_args = (
             self.pending_snapshot['embeddings'],
@@ -792,6 +814,96 @@ class ConditionalImprovementStrategy(Strategy):
                     classifier_loss=latest.get('classifier_loss'),
                     training_skipped=not completed)
 
+    def _observe_historical_cross(self, queried_indices, labels, round_index):
+        current_round = self.completed_rounds + 1 if round_index is None else int(round_index)
+        completed = []
+        for snapshot in reversed(self.historical_snapshots):
+            state_round = snapshot['state_round']
+            if state_round > current_round - 2:
+                continue
+            if len(completed) >= self.history_states:
+                break
+            started = time.perf_counter()
+            pool_indices = snapshot['pool_indices']
+            offsets = np.searchsorted(pool_indices, queried_indices)
+            if (np.any(offsets >= len(pool_indices)) or
+                    not np.array_equal(pool_indices[offsets], queried_indices) or
+                    np.intersect1d(snapshot['labeled_indices'], queried_indices).size):
+                raise ValueError('Historical query was labeled or absent at the old state')
+            batches = [batch for batch in self.revealed_batches
+                       if state_round < batch['round'] < current_round]
+            if len(batches) != current_round - state_round - 1:
+                raise ValueError('Missing historical reference batch')
+            reference_indices = np.concatenate([batch['indices'] for batch in batches])
+            reference_labels = torch.cat([batch['labels'] for batch in batches])
+            if (np.intersect1d(reference_indices, queried_indices).size or
+                    np.intersect1d(reference_indices, snapshot['labeled_indices']).size or
+                    len(np.unique(reference_indices)) != len(reference_indices)):
+                raise ValueError('Historical reference overlaps labeled/query examples')
+            reference_offsets = np.searchsorted(pool_indices, reference_indices)
+            if (np.any(reference_offsets >= len(pool_indices)) or
+                    not np.array_equal(pool_indices[reference_offsets], reference_indices)):
+                raise ValueError('Historical reference absent from old unlabeled pool')
+            embeddings = snapshot['pool_embeddings'][offsets]
+            probabilities = snapshot['pool_probabilities'][offsets]
+            residual = probabilities.clone()
+            residual[torch.arange(len(labels)), probabilities.argmax(1)] -= 1
+            features = torch.stack([
+                self._sequential_context(snapshot['pool_static_features'][offsets],
+                                         residual, embeddings, list(range(position)),
+                                         len(labels))[position]
+                for position in range(len(labels))])
+            utilities = compute_sequential_prefix_utilities(
+                embeddings, probabilities, labels,
+                snapshot['pool_embeddings'][reference_offsets],
+                snapshot['pool_probabilities'][reference_offsets], reference_labels,
+                learning_rate=self.virtual_learning_rate,
+                head_has_bias=snapshot['head_has_bias'])
+            targets = (utilities > 0).float()
+            with torch.no_grad():
+                old_logits = torch.func.functional_call(
+                    self.improvement_classifier,
+                    {key: value.to(self.device) for key, value in
+                     snapshot['acquisition_classifier'].items()},
+                    (features.to(self.device),))
+                scores = old_logits.sigmoid().cpu()
+            auc = (float(roc_auc_score(targets.numpy(), scores.numpy()))
+                   if torch.unique(targets).numel() == 2 else None)
+            self.replay.add(features, targets, utilities, current_round, scores=scores)
+            completed.append(dict(state_round=state_round, query_round=current_round,
+                reference_size=len(reference_labels), target_positive_rate=float(targets.mean()),
+                utility_mean=float(utilities.mean()),
+                utility_std=float(utilities.std(unbiased=False)), pre_update_auroc=auc,
+                target_seconds=time.perf_counter() - started,
+                reference_indices=reference_indices.tolist(),
+                queried_indices=queried_indices.tolist(), utilities=utilities.tolist(),
+                targets=targets.tolist()))
+        classifier_loss = self.update_improvement_classifier() if completed else None
+        snapshot = self.pending_snapshot
+        head = (getattr(self.clf, 'linear', None) or getattr(self.clf, 'classifier', None)
+                or getattr(self.clf, 'lm', None))
+        if not isinstance(head, torch.nn.Linear):
+            raise ValueError('Historical DECAL requires a linear classifier head')
+        snapshot.update(state_round=current_round, head_has_bias=head.bias is not None)
+        self.historical_snapshots.append(snapshot)
+        self.historical_snapshots = self.historical_snapshots[-(self.history_states + 1):]
+        self.revealed_batches.append(dict(round=current_round, indices=queried_indices.copy(),
+                                          labels=labels.detach().cpu().clone()))
+        self.pending_snapshot = None
+        self.completed_rounds += 1
+        return dict(round=current_round, selected_indices=queried_indices.tolist(),
+                    utility_mode=self.utility_mode, reference_mode='historical-cross',
+                    scoring_seconds=snapshot.get('scoring_seconds'),
+                    completed_targets=completed, historical_state_count=len(self.historical_snapshots),
+                    state_round=completed[0]['state_round'] if completed else None,
+                    query_round=current_round, reference_size=completed[0]['reference_size'] if completed else None,
+                    target_positive_rate=(float(np.mean([x['target_positive_rate'] for x in completed]))
+                                          if completed else None),
+                    pre_update_auroc=(float(np.mean([x['pre_update_auroc'] for x in completed
+                                                    if x['pre_update_auroc'] is not None]))
+                                      if any(x['pre_update_auroc'] is not None for x in completed) else None),
+                    classifier_loss=classifier_loss, training_skipped=not completed)
+
     def state_dict(self):
         state = {
             'version': self.version,
@@ -809,6 +921,10 @@ class ConditionalImprovementStrategy(Strategy):
         if self.reference_mode == 'future':
             state['pending_targets'] = self.pending_targets
             state['future_rounds'] = self.future_rounds
+        elif self.reference_mode == 'historical-cross':
+            state['historical_snapshots'] = self.historical_snapshots
+            state['revealed_batches'] = self.revealed_batches
+            state['history_states'] = self.history_states
         return state
 
     def load_state_dict(self, state):
@@ -818,6 +934,23 @@ class ConditionalImprovementStrategy(Strategy):
             if 'pending_targets' not in state or state.get('future_rounds') != self.future_rounds:
                 raise ValueError('Incompatible future DECAL target queue')
             self.pending_targets = state['pending_targets']
+        elif self.reference_mode == 'historical-cross':
+            if (state.get('history_states') != self.history_states or
+                    'historical_snapshots' not in state or 'revealed_batches' not in state):
+                raise ValueError('Incompatible historical DECAL checkpoint')
+            self.historical_snapshots = state['historical_snapshots']
+            self.revealed_batches = state['revealed_batches']
+            if len(self.historical_snapshots) > self.history_states + 1:
+                raise ValueError('Too many historical snapshots')
+            for snapshot in self.historical_snapshots:
+                pool = np.asarray(snapshot['pool_indices'])
+                labeled = np.asarray(snapshot['labeled_indices'])
+                if ('labels' in snapshot or np.intersect1d(pool, labeled).size or
+                        np.any(np.diff(pool) <= 0) or
+                        len(snapshot['pool_static_features']) != len(pool) or
+                        len(snapshot['pool_embeddings']) != len(pool) or
+                        len(snapshot['pool_probabilities']) != len(pool)):
+                    raise ValueError('Historical snapshot contains labels or inconsistent pool')
         self.improvement_classifier.load_state_dict(state['classifier'])
         self.optimizer.load_state_dict(state['optimizer'])
         self.replay.load_state_dict(state['replay'])

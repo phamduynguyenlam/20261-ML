@@ -477,6 +477,34 @@ class PipelineTests(unittest.TestCase):
             for key in ('origin_round', 'target_round', 'reference_indices', 'targets', 'utilities'):
                 self.assertEqual(a[key], b[key])
 
+    def test_historical_cross_targets_and_resume(self):
+        common = ['--nEnd', '22', '--nQuery', '4', '--ocil-utility', 'sequential-prefix',
+                  '--ocil-batch-context', 'gradient-summary', '--ocil-reference',
+                  'historical-cross', '--ocil-history-states', '3',
+                  '--ocil-epochs', '1', '--ocil-warmup-rounds', '0']
+        full, _ = self.execute('historical-full', 'decal', common)
+        first, directory = self.execute('historical-resume', 'decal',
+                                        [*common, '--rounds', '2'])
+        resumed, _ = self.execute('historical-resume', 'decal',
+                                  [*common, '--resume', str(directory / 'checkpoint.pt')])
+        self.assertEqual(full['selections'], resumed['selections'])
+        self.assertEqual(first['improvement_state']['replay']['version'],
+                         'ocil-replay-historical-cross-v1')
+        for key, value in full['improvement_state']['classifier'].items():
+            self.assertTrue(torch.equal(value, resumed['improvement_state']['classifier'][key]))
+        a = [x for row in full['acquisition_history'] for x in row['completed_targets']]
+        b = [x for row in resumed['acquisition_history'] for x in row['completed_targets']]
+        self.assertEqual([(x['state_round'], x['query_round'], x['reference_size']) for x in a],
+                         [(1, 3, 4), (2, 4, 4), (1, 4, 8)])
+        for expected, actual in zip(a, b):
+            for key in ('state_round', 'query_round', 'targets', 'utilities', 'reference_indices'):
+                self.assertEqual(expected[key], actual[key])
+            self.assertTrue(set(expected['reference_indices']).isdisjoint(
+                expected['queried_indices']))
+        self.assertTrue(all('labels' not in snapshot for snapshot in
+                            full['improvement_state']['historical_snapshots']))
+        self.assertEqual(full['improvement_state']['update_count'], 2)
+
     def test_decal_regression_supports_all_priors_and_resume_compatibility(self):
         common = [
             '--nEnd', '14', '--ocil-objective', 'regression',
