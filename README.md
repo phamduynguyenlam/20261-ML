@@ -36,6 +36,8 @@ Mỗi round sau khi chọn mẫu, `metrics.csv` ghi `batch_nn_distance_mean`, `b
 
 ### DECAL theo thứ tự chọn trong batch
 
+`--ocil-virtual-steps 5` (hoặc `10`) tạo utility bằng nhiều bước SGD ảo trên head cho từng prefix, tính lại gradient sau mỗi bước. Mỗi bước giữ learning rate `--ocil-virtual-lr` và chia tổng gradient cho batch size; mặc định 1 bước. Tham số này áp dụng cho `sequential-prefix`, được lưu vào config để kiểm tra khi resume. Nó khác `--ocil-epochs`, là số epoch train acquisition classifier trên replay.
+
 Biến thể `--ocil-observe-per-query` chỉ dùng với `--ocil-utility sequential-prefix --ocil-reference archive`. Đây là giao thức oracle phản hồi từng ảnh: chọn ảnh, nhận nhãn thật, cập nhật gradient của prefix bằng nhãn vừa nhận, rồi chọn ảnh tiếp theo. Các ứng viên chưa query vẫn dùng gradient theo nhãn giả. Task model và acquisition classifier giữ nguyên trọng số trong round; cuối round mới tính utility và train như thường. Feature trong replay được lưu đúng lúc chọn. Mỗi ảnh nhận nhãn một lần và chiếm một đơn vị ngân sách. Biến thể có checkpoint/replay riêng, không resume từ bản batch query song song. So sánh accuracy với baseline batch song song cần ghi rõ khác biệt về thời điểm oracle phản hồi.
 
 Lệnh PowerShell thử một seed:

@@ -73,6 +73,41 @@ class ConditionalImprovementTests(unittest.TestCase):
             self.assertAlmostEqual(float(actual.sum()), float(losses[0] - losses[-1]), places=12)
             self.assertAlmostEqual(float(actual[0]), float(losses[0] - losses[1]), places=12)
 
+    def test_multiple_virtual_steps_recompute_prefix_gradients(self):
+        torch.manual_seed(21)
+        embeddings = torch.randn(3, 4, dtype=torch.float64)
+        references = torch.randn(5, 4, dtype=torch.float64)
+        labels = torch.tensor([0, 2, 1])
+        reference_labels = torch.tensor([0, 1, 2, 0, 1])
+        for bias in (False, True):
+            head = torch.nn.Linear(4, 3, bias=bias, dtype=torch.float64)
+            probs = head(embeddings).softmax(1)
+            ref_probs = head(references).softmax(1)
+            losses = []
+            for prefix in range(4):
+                weights = head.weight.detach().clone()
+                head_bias = head.bias.detach().clone() if bias else None
+                for _ in range(5):
+                    if prefix == 0:
+                        break
+                    logits = embeddings[:prefix] @ weights.T
+                    if bias:
+                        logits += head_bias
+                    residual = logits.softmax(1) - F.one_hot(labels[:prefix], 3)
+                    weights -= 0.01 / 3 * residual.T @ embeddings[:prefix]
+                    if bias:
+                        head_bias -= 0.01 / 3 * residual.sum(0)
+                logits = references @ weights.T
+                if bias:
+                    logits += head_bias
+                losses.append(F.cross_entropy(logits, reference_labels))
+            expected = torch.stack(losses[:-1]) - torch.stack(losses[1:])
+            actual = compute_sequential_prefix_utilities(
+                embeddings, probs, labels, references, ref_probs, reference_labels,
+                learning_rate=0.01, head_has_bias=bias, steps=5)
+            torch.testing.assert_close(actual, expected, rtol=1e-10, atol=1e-10)
+            self.assertAlmostEqual(float(actual.sum()), float(losses[0] - losses[-1]), places=12)
+
     def make_regression_observer(self, utilities, predictions):
         strategy = ConditionalImprovementStrategy.__new__(ConditionalImprovementStrategy)
         strategy.objective = 'regression'

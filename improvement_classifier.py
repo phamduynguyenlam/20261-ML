@@ -163,7 +163,7 @@ def compute_full_batch_loo_utilities(
 def compute_sequential_prefix_utilities(
         batch_embeddings, batch_probabilities, batch_labels,
         reference_embeddings, reference_probabilities, reference_labels,
-        learning_rate=0.01, head_has_bias=False):
+        learning_rate=0.01, head_has_bias=False, steps=1):
     """Marginal archive CE reduction along the queried order, with fixed 1/B scale."""
     batch_size, classes = batch_probabilities.shape
     if (batch_size < 1 or classes < 2 or len(batch_embeddings) != batch_size
@@ -175,6 +175,8 @@ def compute_sequential_prefix_utilities(
         raise ValueError('Invalid sequential-prefix batch/reference dimensions')
     if not math.isfinite(learning_rate) or learning_rate <= 0:
         raise ValueError('Virtual learning rate must be finite and positive')
+    if not isinstance(steps, int) or steps < 1:
+        raise ValueError('Virtual steps must be a positive integer')
     tensors = (batch_embeddings, batch_probabilities, reference_embeddings,
                reference_probabilities)
     if not all(torch.isfinite(value).all() for value in tensors):
@@ -195,6 +197,30 @@ def compute_sequential_prefix_utilities(
     logits = reference_probabilities.clamp_min(torch.finfo(dtype).tiny).log()
     previous_loss = F.cross_entropy(logits, reference_labels)
     utilities = torch.empty(batch_size, dtype=dtype, device=device)
+    if steps > 1:
+        base_batch_logits = probabilities.clamp_min(torch.finfo(dtype).tiny).log()
+        base_reference_logits = logits
+        one_hot = F.one_hot(labels, num_classes=classes).to(dtype)
+        for prefix in range(1, batch_size + 1):
+            delta_weights = torch.zeros(classes, embeddings.shape[1], dtype=dtype, device=device)
+            delta_bias = torch.zeros(classes, dtype=dtype, device=device)
+            for _ in range(steps):
+                virtual_logits = base_batch_logits[:prefix] + embeddings[:prefix] @ delta_weights.T
+                if head_has_bias:
+                    virtual_logits = virtual_logits + delta_bias
+                current_residual = virtual_logits.softmax(dim=1) - one_hot[:prefix]
+                delta_weights -= (learning_rate / batch_size) * (current_residual.T @ embeddings[:prefix])
+                if head_has_bias:
+                    delta_bias -= (learning_rate / batch_size) * current_residual.sum(dim=0)
+            reference_logits = base_reference_logits + references @ delta_weights.T
+            if head_has_bias:
+                reference_logits = reference_logits + delta_bias
+            loss = F.cross_entropy(reference_logits, reference_labels)
+            utilities[prefix - 1] = previous_loss - loss
+            previous_loss = loss
+        if not torch.isfinite(utilities).all():
+            raise FloatingPointError('Non-finite sequential-prefix utilities')
+        return utilities
     for index in range(batch_size):
         similarity = references @ embeddings[index]
         if head_has_bias:

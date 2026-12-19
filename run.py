@@ -86,6 +86,8 @@ def main(argv=None):
                         help='power applied to classifier guidance (default: 1.0)')
     parser.add_argument('--ocil-virtual-lr', type=float, default=None,
                         help='virtual last-layer SGD learning rate (default: 0.01)')
+    parser.add_argument('--ocil-virtual-steps', type=int, default=1,
+                        help='virtual head SGD steps per prefix (default: 1)')
     parser.add_argument('--ocil-target', choices=['median', 'sign'], default=None,
                         help='binary target rule (default: sign)')
     parser.add_argument('--ocil-floor', type=float, default=0.2)
@@ -190,6 +192,9 @@ def main(argv=None):
     if opts.ocil_observe_per_query and (opts.alg != 'decal' or
             opts.ocil_utility != 'sequential-prefix' or opts.ocil_reference != 'archive'):
         parser.error('--ocil-observe-per-query requires DECAL sequential-prefix archive')
+    if opts.ocil_virtual_steps < 1 or (opts.ocil_virtual_steps > 1 and
+            opts.alg == 'decal' and opts.ocil_utility != 'sequential-prefix'):
+        parser.error('Multiple virtual steps require DECAL sequential-prefix')
     if opts.ocil_reference == 'future' and (opts.alg != 'decal' or opts.ocil_utility != 'sequential-prefix'):
         parser.error('Future reference requires --alg decal --ocil-utility sequential-prefix')
     if opts.ocil_reference == 'historical-cross' and (opts.alg != 'decal' or opts.ocil_utility != 'sequential-prefix'):
@@ -359,6 +364,7 @@ def main(argv=None):
     args['ocil_observe_per_query'] = opts.ocil_observe_per_query
     args['ocil_guidance_power'] = opts.ocil_guidance_power
     args['ocil_virtual_lr'] = opts.ocil_virtual_lr
+    args['ocil_virtual_steps'] = opts.ocil_virtual_steps
     if opts.max_epochs is not None:
         args['max_epochs'] = opts.max_epochs
     args['loader_tr_args']['num_workers'] = opts.workers

@@ -67,6 +67,9 @@ class ConditionalImprovementStrategy(Strategy):
         self.exploration = args['ocil_exploration']
         self.guidance_power = args.get('ocil_guidance_power', 1.0)
         self.virtual_learning_rate = args.get('ocil_virtual_lr', 0.01)
+        self.virtual_steps = int(args.get('ocil_virtual_steps', 1))
+        if self.virtual_steps < 1 or (self.virtual_steps > 1 and self.utility_mode != 'sequential-prefix'):
+            raise ValueError('Multiple virtual steps require sequential-prefix utility')
         self.epochs = args['ocil_epochs']
         self.minibatch = args['ocil_minibatch']
         self.learning_rate = args['ocil_lr']
@@ -603,7 +606,7 @@ class ConditionalImprovementStrategy(Strategy):
                 raise ValueError('Sequential DECAL needs a linear classifier head')
             utilities = compute_sequential_prefix_utilities(
                 *utility_args, learning_rate=self.virtual_learning_rate,
-                head_has_bias=head.bias is not None,
+                head_has_bias=head.bias is not None, steps=self.virtual_steps,
             )
         else:
             utilities = compute_full_batch_loo_utilities(
@@ -627,6 +630,7 @@ class ConditionalImprovementStrategy(Strategy):
             'selected_indices': queried_indices.tolist(),
             'prior': self.prior,
             'utility_mode': self.utility_mode,
+            'virtual_steps': getattr(self, 'virtual_steps', 1),
             'batch_context': getattr(self, 'batch_context', 'none'),
             'observe_per_query': getattr(self, 'observe_per_query', False),
             'scoring_seconds': self.pending_snapshot.get('scoring_seconds'),
@@ -799,7 +803,7 @@ class ConditionalImprovementStrategy(Strategy):
                 record['embeddings'], record['probabilities'], record['labels'],
                 record['pool_embeddings'][offsets], record['pool_probabilities'][offsets],
                 future_labels, learning_rate=self.virtual_learning_rate,
-                head_has_bias=record['head_has_bias'])
+                head_has_bias=record['head_has_bias'], steps=self.virtual_steps)
             targets = (utilities > 0).float()
             scores = record['classifier_scores'].numpy()
             auroc = (float(roc_auc_score(targets.numpy(), scores))
@@ -884,7 +888,7 @@ class ConditionalImprovementStrategy(Strategy):
                 snapshot['pool_embeddings'][reference_offsets],
                 snapshot['pool_probabilities'][reference_offsets], reference_labels,
                 learning_rate=self.virtual_learning_rate,
-                head_has_bias=snapshot['head_has_bias'])
+                head_has_bias=snapshot['head_has_bias'], steps=self.virtual_steps)
             targets = (utilities > 0).float()
             with torch.no_grad():
                 old_logits = torch.func.functional_call(

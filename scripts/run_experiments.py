@@ -54,6 +54,7 @@ def main():
                         help='power applied to classifier guidance (default: 1.0)')
     parser.add_argument('--ocil-virtual-lr', type=float, default=None,
                         help='virtual last-layer SGD learning rate (default: 0.01)')
+    parser.add_argument('--ocil-virtual-steps', type=int, default=1)
     parser.add_argument('--ocil-target', choices=['median', 'sign'], default=None,
                         help='binary target rule (default: sign)')
     parser.add_argument('--ocil-floor', type=float, default=0.2)
@@ -75,6 +76,9 @@ def main():
     if args.ocil_observe_per_query and (args.ocil_utility != 'sequential-prefix' or
             args.ocil_reference != 'archive' or any(a != 'decal' for a in args.algorithms)):
         parser.error('--ocil-observe-per-query requires DECAL sequential-prefix archive')
+    if args.ocil_virtual_steps < 1 or (args.ocil_virtual_steps > 1 and
+            'decal' in args.algorithms and args.ocil_utility != 'sequential-prefix'):
+        parser.error('Multiple virtual steps require DECAL sequential-prefix')
     if args.ocil_batch_context is None:
         args.ocil_batch_context = ('gradient-summary'
                                    if args.ocil_utility == 'sequential-prefix' else 'none')
@@ -188,6 +192,7 @@ def main():
                        '--ocil-reference', args.ocil_reference,
                        '--ocil-future-rounds', str(args.ocil_future_rounds),
                        '--ocil-history-states', str(args.ocil_history_states),
+                       '--ocil-virtual-steps', str(args.ocil_virtual_steps),
                        '--path', str(args.path.resolve()), '--output', str(output)]
             if args.ocil_observe_per_query:
                 command.append('--ocil-observe-per-query')

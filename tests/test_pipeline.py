@@ -94,6 +94,25 @@ class PipelineTests(unittest.TestCase):
             self.assertTrue(torch.equal(value, resumed['improvement_state']['classifier'][key]))
         self.assertEqual(first['improvement_state']['version'], 'decal-sequential-per-query-oracle-v1')
 
+    def test_five_virtual_steps_resume_and_config_guard(self):
+        options = ['--nEnd', '14', '--ocil-utility', 'sequential-prefix',
+                   '--ocil-batch-context', 'gradient-summary',
+                   '--ocil-virtual-steps', '5', '--ocil-epochs', '1']
+        full, _ = self.execute('virtual-five-full', 'decal', options)
+        _, directory = self.execute('virtual-five-resume', 'decal',
+                                    [*options, '--rounds', '1'])
+        resumed, _ = self.execute('virtual-five-resume', 'decal',
+                                  [*options, '--resume', str(directory / 'checkpoint.pt')])
+        self.assertEqual(full['selections'], resumed['selections'])
+        self.assertEqual(full['config']['ocil_virtual_steps'], 5)
+        for key, value in full['improvement_state']['classifier'].items():
+            self.assertTrue(torch.equal(value, resumed['improvement_state']['classifier'][key]))
+        with self.assertRaisesRegex(ValueError, 'configuration differs'):
+            self.execute('virtual-five-resume', 'decal',
+                         ['--nEnd', '14', '--ocil-utility', 'sequential-prefix',
+                          '--ocil-batch-context', 'gradient-summary',
+                          '--ocil-epochs', '1', '--resume', str(directory / 'checkpoint.pt')])
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
