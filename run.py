@@ -29,6 +29,8 @@ from query_strategies import (RandomSampling, BadgeSampling, BaselineSampling,
 from query_strategies.neural_acquisition import NeuralAcquisitionStrategy
 from query_strategies.conditional_improvement import ConditionalImprovementStrategy
 from query_strategies.decal_no_classifier import DecalNoClassifierStrategy
+from query_strategies.prior_advantage import PriorAdvantageStrategy
+from query_strategies.lookahead_prior import LookaheadPriorStrategy
 
 
 def main(argv=None):
@@ -36,7 +38,8 @@ def main(argv=None):
     parser.add_argument('--alg', help='acquisition algorithm', default='rand',
                         choices=['rand', 'entropy', 'coreset', 'badge', 'bald',
                                  'conf', 'marg', 'bait', 'baseline', 'albl', 'acquisition',
-                                 'decal', 'decal-no-classifier'])
+                                 'decal', 'decal-no-classifier', 'decal-advantage',
+                                 'lookahead-prior'])
     parser.add_argument('--did', help='openML dataset index, if any', type=int, default=0)
     parser.add_argument('--lr', help='learning rate', type=float, default=1e-4)
     parser.add_argument('--model', choices=['mlp', 'resnet', 'vgg', 'lin'], default='mlp')
@@ -61,6 +64,8 @@ def main(argv=None):
     parser.add_argument('--n-drop', type=int, default=20)
     parser.add_argument('--val-per-round', type=int, default=None,
                         help='validation labels per round, included in budget (acquisition: 2, others: 0)')
+    parser.add_argument('--initial-val', type=int, default=0,
+                        help='initial disjoint validation labels, included in budget')
     parser.add_argument('--acq-hidden', type=int, default=32)
     parser.add_argument('--acq-lr', type=float, default=0.0003)
     parser.add_argument('--acq-temperature', type=float, default=1.0)
@@ -92,8 +97,14 @@ def main(argv=None):
     parser.add_argument('--ocil-exploration', type=float, default=0.1)
     parser.add_argument('--ocil-selection', choices=['badge'], default='badge')
     parser.add_argument('--ocil-use-labeled-distance', type=int, choices=[0, 1], default=1)
-    parser.add_argument('--ocil-utility', choices=['full-batch-loo', 'sequential-prefix'],
+    parser.add_argument('--ocil-utility', choices=['full-batch-loo', 'sequential-prefix',
+                                                  'single-step-validation'],
                         default=None)
+    parser.add_argument('--adv-target-kl', type=float, default=0.05)
+    parser.add_argument('--adv-scorer', choices=['mlp', 'ridge'], default=None)
+    parser.add_argument('--adv-diversity-gamma', type=float, default=None)
+    parser.add_argument('--lookahead-reference', type=int, default=256)
+    parser.add_argument('--lookahead-top-k', type=int, default=0)
     parser.add_argument('--ocil-batch-context', choices=['none', 'gradient-summary'],
                         default=None)
     opts = parser.parse_args(argv)
@@ -124,15 +135,30 @@ def main(argv=None):
         else saved_config.get('ocil_top_k', 100)
     )
     saved_utility = saved_config.get('ocil_utility', 'full-batch-loo')
-    if saved_utility not in ('full-batch-loo', 'sequential-prefix'):
+    if saved_utility not in ('full-batch-loo', 'sequential-prefix',
+                             'single-step-validation'):
         saved_utility = 'full-batch-loo'
     opts.ocil_utility = opts.ocil_utility or saved_utility
+    opts.adv_scorer = opts.adv_scorer or saved_config.get('adv_scorer', 'mlp')
+    opts.adv_diversity_gamma = (
+        opts.adv_diversity_gamma if opts.adv_diversity_gamma is not None
+        else saved_config.get('adv_diversity_gamma', 0.0)
+    )
+    if opts.alg == 'decal-advantage':
+        if opts.ocil_prior != 'entropy' or opts.ocil_utility not in (
+                'full-batch-loo', 'single-step-validation'):
+            parser.error('decal-advantage requires entropy prior and single-step utility')
+        opts.ocil_objective = 'regression'
+        opts.ocil_utility = 'single-step-validation'
     opts.ocil_batch_context = (opts.ocil_batch_context or
                                saved_config.get('ocil_batch_context',
                                                 'gradient-summary' if opts.ocil_utility == 'sequential-prefix'
                                                 else 'none'))
     opts.ocil_acquisition_version = (
-        'sequential-gradient-summary-v1' if opts.ocil_utility == 'sequential-prefix'
+        ('prior-advantage-diverse-v1' if opts.adv_diversity_gamma > 0
+         else 'prior-advantage-ridge-v1' if opts.adv_scorer == 'ridge'
+         else 'prior-advantage-v1') if opts.alg == 'decal-advantage'
+        else 'sequential-gradient-summary-v1' if opts.ocil_utility == 'sequential-prefix'
         else 'entropy-topk-two-stage-v1' if opts.ocil_prior == 'entropy-topk'
         else 'standard-prior-v1'
     )
@@ -153,11 +179,11 @@ def main(argv=None):
     for key, value in zip(('nStart', 'nQuery', 'nEnd'), defaults):
         if getattr(opts, key) is None:
             setattr(opts, key, value)
-    if opts.nStart < 1 or opts.nQuery < 1 or opts.nEnd < opts.nStart:
-        parser.error('Require nStart >= 1, nQuery >= 1 and nEnd >= nStart')
+    if opts.nStart < 1 or opts.nQuery < 1 or opts.nEnd < opts.nStart + opts.initial_val:
+        parser.error('Require nStart >= 1, nQuery >= 1 and nEnd >= nStart + initial_val')
     if opts.rounds < 0 or opts.workers < 0 or (opts.max_epochs is not None and opts.max_epochs < 1):
         parser.error('rounds/workers must be nonnegative and max-epochs positive')
-    if opts.val_per_round < 0 or opts.val_per_round >= opts.nQuery:
+    if opts.initial_val < 0 or opts.val_per_round < 0 or opts.val_per_round >= opts.nQuery:
         parser.error('val-per-round must be nonnegative and less than nQuery')
     if opts.trunc != -1 and opts.trunc < 1:
         parser.error('trunc must be -1 or positive')
@@ -176,8 +202,15 @@ def main(argv=None):
         parser.error('DECAL requires --val-per-round 0')
     if opts.alg == 'decal-no-classifier' and opts.val_per_round != 0:
         parser.error('DECAL w/o Classifier requires --val-per-round 0')
+    if opts.alg == 'decal-advantage' and (opts.initial_val < 1 or opts.val_per_round != 0):
+        parser.error('decal-advantage needs --initial-val > 0 and --val-per-round 0')
+    if opts.alg == 'lookahead-prior' and opts.val_per_round != 0:
+        parser.error('lookahead-prior needs --val-per-round 0')
+    if opts.lookahead_reference < 1 or opts.lookahead_top_k < 0:
+        parser.error('Invalid lookahead reference or top-k size')
     if ((opts.ocil_utility, opts.ocil_batch_context) not in
-            (('full-batch-loo', 'none'), ('sequential-prefix', 'gradient-summary'))):
+            (('full-batch-loo', 'none'), ('single-step-validation', 'none'),
+             ('sequential-prefix', 'gradient-summary'))):
         parser.error('Invalid --ocil-utility/--ocil-batch-context combination')
     if (opts.alg == 'decal' and opts.ocil_utility == 'sequential-prefix'
             and (opts.ocil_objective != 'classification' or opts.ocil_target != 'sign')):
@@ -199,7 +232,10 @@ def main(argv=None):
             or not math.isfinite(opts.ocil_guidance_power)
             or opts.ocil_guidance_power < 0
             or not math.isfinite(opts.ocil_virtual_lr)
-            or opts.ocil_virtual_lr <= 0):
+            or opts.ocil_virtual_lr <= 0
+            or not math.isfinite(opts.adv_target_kl) or opts.adv_target_kl < 0
+            or not math.isfinite(opts.adv_diversity_gamma)
+            or opts.adv_diversity_gamma < 0):
         parser.error('Invalid DECAL hyperparameters')
     if (opts.alg in ('decal', 'decal-no-classifier')
             and opts.ocil_prior == 'entropy-topk'
@@ -340,6 +376,11 @@ def main(argv=None):
     args['ocil_batch_context'] = opts.ocil_batch_context
     args['ocil_guidance_power'] = opts.ocil_guidance_power
     args['ocil_virtual_lr'] = opts.ocil_virtual_lr
+    args['adv_target_kl'] = opts.adv_target_kl
+    args['adv_scorer'] = opts.adv_scorer
+    args['adv_diversity_gamma'] = opts.adv_diversity_gamma
+    args['lookahead_reference'] = opts.lookahead_reference
+    args['lookahead_top_k'] = opts.lookahead_top_k
     if opts.max_epochs is not None:
         args['max_epochs'] = opts.max_epochs
     args['loader_tr_args']['num_workers'] = opts.workers
@@ -354,14 +395,17 @@ def main(argv=None):
         parser.error('nStart exceeds pool size')
     budget = min(opts.nEnd, n_pool)
     args['nEnd'] = budget
-    NUM_ROUND = math.ceil((budget - NUM_INIT_LB) / NUM_QUERY)
+    NUM_ROUND = math.ceil((budget - NUM_INIT_LB - opts.initial_val) / NUM_QUERY)
     if opts.rounds:
         NUM_ROUND = min(NUM_ROUND, opts.rounds)
     pool_state = None
-    if opts.val_per_round:
+    if opts.val_per_round or opts.initial_val:
         pool_state = PoolState(
             n_pool, opts.seed, opts.nStart, original_indices=pool_original_indices
         )
+        if opts.initial_val > pool_state.validation_remaining:
+            parser.error('--initial-val exceeds validation partition')
+        pool_state.reveal_next_validation(opts.initial_val)
         if opts.nStart > len(pool_state.train_positions):
             parser.error('nStart exceeds the training candidate pool')
         print('number of train candidates: {}'.format(len(pool_state.train_positions)), flush=True)
@@ -369,6 +413,14 @@ def main(argv=None):
         X_pool = X_tr[pool_state.train_positions]
         Y_pool = torch.as_tensor(Y_tr)[pool_state.train_positions]
         idxs_lb = pool_state.train_mask
+        if opts.alg == 'decal-advantage':
+            positions = pool_state.positions_for_original(
+                pool_state.validation_original_indices)
+            validation_x = X_tr[positions]
+            args['adv_validation_x'] = (validation_x.numpy()
+                                        if isinstance(validation_x, torch.Tensor)
+                                        else validation_x)
+            args['adv_validation_y'] = torch.as_tensor(Y_tr)[positions]
     else:
         X_pool, Y_pool = X_tr, Y_tr
         idxs_lb = np.zeros(n_pool, dtype=bool)
@@ -432,6 +484,15 @@ def main(argv=None):
             strategy = ConditionalImprovementStrategy(
                 X_pool, Y_pool, idxs_lb, net, handler, args
             )
+    elif opts.alg == 'decal-advantage':
+        with acquisition_rng(opts.seed, 0x0C11):
+            strategy = PriorAdvantageStrategy(
+                X_pool, Y_pool, idxs_lb, net, handler, args
+            )
+    elif opts.alg == 'lookahead-prior':
+        strategy = LookaheadPriorStrategy(
+            X_pool, Y_pool, idxs_lb, net, handler, args
+        )
     elif opts.alg == 'decal-no-classifier':
         with acquisition_rng(opts.seed, 0x0C11):
             strategy = DecalNoClassifierStrategy(
@@ -465,8 +526,9 @@ def main(argv=None):
     latest_val_ce = None
     policy = None
     acquisition_history = None
-    improvement_state = strategy if opts.alg == 'decal' else None
-    strategy_state = strategy if opts.alg == 'decal-no-classifier' else None
+    improvement_state = strategy if opts.alg in ('decal', 'decal-advantage') else None
+    strategy_state = (strategy if opts.alg in ('decal-no-classifier', 'lookahead-prior')
+                      else None)
     if opts.alg == 'acquisition':
         with acquisition_rng(opts.seed, 0xAC01):
             policy = AcquisitionPolicy(strategy.point_feature_dim, strategy.device,
@@ -477,9 +539,9 @@ def main(argv=None):
                                        clip_eps=opts.acq_clip_eps,
                                        target_kl=opts.acq_target_kl)
         acquisition_history = []
-    elif opts.alg == 'decal':
+    elif opts.alg in ('decal', 'decal-advantage'):
         acquisition_history = []
-    elif opts.alg == 'decal-no-classifier':
+    elif opts.alg in ('decal-no-classifier', 'lookahead-prior'):
         acquisition_history = []
     if opts.resume:
         saved = saved_checkpoint
@@ -608,6 +670,15 @@ def main(argv=None):
                 selected_original_indices = pool_state.reveal_training(q_idxs)
                 idxs_lb = pool_state.train_mask
                 selections.append(selected_original_indices.tolist())
+                if improvement_state is not None and len(q_idxs):
+                    update_started = time.perf_counter()
+                    with acquisition_rng(opts.seed, rd * 16 + 11):
+                        acquisition_details = strategy.observe(
+                            q_idxs, torch.as_tensor(Y_pool)[q_idxs], round_index=rd
+                        )
+                    improvement_update_seconds = time.perf_counter() - update_started
+                elif opts.alg == 'lookahead-prior' and n_train:
+                    acquisition_details = strategy.last_query_details
                 strategy.update(idxs_lb)
             sync_device()
             acquisition_seconds = time.perf_counter() - started
@@ -679,7 +750,8 @@ def main(argv=None):
                     'pre_update_mae', 'pre_update_mse',
                     'regression_training_loss', 'regression_update_skipped',
                     'regression_skipped_update_fraction', 'contribution_seconds',
-                    'scoring_seconds', 'position_pre_update_auroc_mean'):
+                    'scoring_seconds', 'position_pre_update_auroc_mean',
+                    'prior_kl', 'prior_tv', 'tilt_scale'):
                 history[-1][f'ocil_{key}'] = acquisition_details.get(key)
         if policy is not None and rd > 0:
             metrics = dict(reward=reward, baseline_before=policy.baseline, baseline_after=policy.baseline,

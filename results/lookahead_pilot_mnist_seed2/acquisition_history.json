@@ -1,0 +1,50 @@
+[
+  {
+    "candidate_pool_size": 100,
+    "selected_entropy_mean": 2.1157021522521973,
+    "predicted_utility_mean": 0.030191707339431783,
+    "predicted_utility_std": 0.009743360763341749,
+    "prior_kl": 0.04069273060751172,
+    "prior_tv": 0.11492094856979213,
+    "tilt_scale": 0.30256625536412685,
+    "batch_nn_distance_mean": 0.4290956315121254,
+    "batch_nn_distance_median": 0.44484406958433564,
+    "batch_nn_distance_min": 0.27018945529958355
+  },
+  {
+    "candidate_pool_size": 100,
+    "selected_entropy_mean": 2.114409923553467,
+    "predicted_utility_mean": 0.019636963022279196,
+    "predicted_utility_std": 0.006755198169776725,
+    "prior_kl": 0.04076445746494313,
+    "prior_tv": 0.11496132258497237,
+    "tilt_scale": 0.2966665367971473,
+    "batch_nn_distance_mean": 0.5238814732297123,
+    "batch_nn_distance_median": 0.5155371202788132,
+    "batch_nn_distance_min": 0.438341346475343
+  },
+  {
+    "candidate_pool_size": 100,
+    "selected_entropy_mean": 2.0767884254455566,
+    "predicted_utility_mean": 0.023079535147906238,
+    "predicted_utility_std": 0.0081537000817164,
+    "prior_kl": 0.0410664390016178,
+    "prior_tv": 0.1017104397605595,
+    "tilt_scale": 0.2756211702967448,
+    "batch_nn_distance_mean": 0.48986498053822924,
+    "batch_nn_distance_median": 0.5233966129064587,
+    "batch_nn_distance_min": 0.24389798141457264
+  },
+  {
+    "candidate_pool_size": 100,
+    "selected_entropy_mean": 1.9975696802139282,
+    "predicted_utility_mean": 0.01734542910083662,
+    "predicted_utility_std": 0.006658801689479758,
+    "prior_kl": 0.041028094639272296,
+    "prior_tv": 0.10307690071482498,
+    "tilt_scale": 0.2772478973934085,
+    "batch_nn_distance_mean": 0.5015025561265242,
+    "batch_nn_distance_median": 0.5082979879408982,
+    "batch_nn_distance_min": 0.28759881792407427
+  }
+]

@@ -1,6 +1,12 @@
 # Data-Efficient Counterfactual Acquisition Learning (DECAL)
 **Bài tập lớn Nhập môn Học máy và Khai phá dữ liệu – IT3190**
 
+Pilot theo hướng gốc `p0(x)c(x)`, với utility validation và KL cap, cùng kết quả MNIST/CIFAR-10: [`scripts/prior_advantage_pilot.md`](scripts/prior_advantage_pilot.md).
+
+Kiểm chứng tiếp utility và scorer trên các probe độc lập từ `p0`, cùng ablation ridge: [`scripts/scorer_probe_pilot.md`](scripts/scorer_probe_pilot.md).
+
+Pilot tiếp theo thử các biến thể và lặp lại CIFAR-10 trên ba seed: [`scripts/algorithm_search_dec18.md`](scripts/algorithm_search_dec18.md).
+
 Pilot kiểm tra đề xuất thay hai mẫu cùng lúc trong batch entropy: xem
 [`scripts/pairwise_swap_pilot.md`](scripts/pairwise_swap_pilot.md). Pilot đo
 lợi ích và tương tác bằng head ridge trên embedding cố định của model trong repo;

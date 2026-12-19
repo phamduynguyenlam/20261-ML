@@ -54,6 +54,58 @@ class ImprovementClassifier(nn.Module):
 
 
 @torch.no_grad()
+def compute_single_step_validation_utilities(
+        batch_embeddings, batch_probabilities, batch_labels,
+        reference_embeddings, reference_probabilities, reference_labels,
+        learning_rate=0.01, head_has_bias=False):
+    """Validation CE reduction from each point's fixed-scale virtual head step.
+
+    The step uses learning_rate / batch_size for every point. Unlike LOO, its
+    denominator and reference set do not change with the point being scored.
+    """
+    batch_size, classes = batch_probabilities.shape
+    if (batch_size < 1 or classes < 2 or len(batch_embeddings) != batch_size
+            or len(batch_labels) != batch_size or len(reference_labels) < 1
+            or len(reference_embeddings) != len(reference_labels)
+            or len(reference_probabilities) != len(reference_labels)
+            or reference_probabilities.shape[1] != classes
+            or batch_embeddings.shape[1] != reference_embeddings.shape[1]):
+        raise ValueError('Invalid single-step batch/reference dimensions')
+    if not math.isfinite(learning_rate) or learning_rate <= 0:
+        raise ValueError('Virtual learning rate must be finite and positive')
+    dtype = torch.float64
+    device = batch_probabilities.device
+    embeddings = batch_embeddings.to(device=device, dtype=dtype)
+    probabilities = batch_probabilities.to(device=device, dtype=dtype)
+    references = reference_embeddings.to(device=device, dtype=dtype)
+    reference_probabilities = reference_probabilities.to(device=device, dtype=dtype)
+    labels = batch_labels.to(device=device, dtype=torch.long)
+    reference_labels = reference_labels.to(device=device, dtype=torch.long)
+    if (not all(torch.isfinite(x).all() for x in
+                (embeddings, probabilities, references, reference_probabilities))
+            or (labels < 0).any() or (labels >= classes).any()
+            or (reference_labels < 0).any() or (reference_labels >= classes).any()):
+        raise ValueError('Invalid single-step inputs')
+    residual = probabilities - F.one_hot(labels, num_classes=classes).to(dtype)
+    similarity = references @ embeddings.T
+    if head_has_bias:
+        similarity = similarity + 1
+    logits = reference_probabilities.clamp_min(torch.finfo(dtype).tiny).log()
+    baseline = F.cross_entropy(logits, reference_labels)
+    utilities = torch.empty(batch_size, dtype=dtype, device=device)
+    for start in range(0, batch_size, 32):
+        end = min(start + 32, batch_size)
+        updated = logits.unsqueeze(0) - (
+            learning_rate / batch_size
+        ) * similarity[:, start:end].T.unsqueeze(2) * residual[start:end].unsqueeze(1)
+        losses = F.cross_entropy(
+            updated.reshape(-1, classes), reference_labels.repeat(end - start),
+            reduction='none').reshape(end - start, len(reference_labels)).mean(1)
+        utilities[start:end] = baseline - losses
+    return utilities
+
+
+@torch.no_grad()
 def compute_full_batch_loo_utilities(
         batch_embeddings, batch_probabilities, batch_labels,
         reference_embeddings, reference_probabilities, reference_labels,

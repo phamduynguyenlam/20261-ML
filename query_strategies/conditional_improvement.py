@@ -12,6 +12,7 @@ from improvement_classifier import (
     ImprovementClassifier,
     ImprovementReplayBuffer,
     compute_full_batch_loo_utilities,
+    compute_single_step_validation_utilities,
     compute_sequential_prefix_utilities,
     improvement_targets_from_utilities,
     standardize_regression_utilities,
@@ -35,6 +36,7 @@ class ConditionalImprovementStrategy(Strategy):
         self.batch_context = args.get('ocil_batch_context', 'none')
         if ((self.utility_mode, self.batch_context) not in
                 (('full-batch-loo', 'none'),
+                 ('single-step-validation', 'none'),
                  ('sequential-prefix', 'gradient-summary'))):
             raise ValueError('Invalid DECAL utility/batch-context combination')
         if (self.utility_mode == 'sequential-prefix'
@@ -539,6 +541,16 @@ class ConditionalImprovementStrategy(Strategy):
             if head is None or not isinstance(head, torch.nn.Linear):
                 raise ValueError('Sequential DECAL needs a linear classifier head')
             utilities = compute_sequential_prefix_utilities(
+                *utility_args, learning_rate=self.virtual_learning_rate,
+                head_has_bias=head.bias is not None,
+            )
+        elif self.utility_mode == 'single-step-validation':
+            head = (getattr(self.clf, 'linear', None)
+                    or getattr(self.clf, 'classifier', None)
+                    or getattr(self.clf, 'lm', None))
+            if head is None or not isinstance(head, torch.nn.Linear):
+                raise ValueError('Single-step utility needs a linear classifier head')
+            utilities = compute_single_step_validation_utilities(
                 *utility_args, learning_rate=self.virtual_learning_rate,
                 head_has_bias=head.bias is not None,
             )

@@ -1,0 +1,17 @@
+{
+  "dataset": "MNIST",
+  "seed": 0,
+  "checkpoint": "results\\adv_pilot_mnist_advantage_seed0\\checkpoint.pt",
+  "probe_count": 32,
+  "steps": 3,
+  "step_scale": 0.001,
+  "probe_stream": 1,
+  "baseline_validation_ce": 0.8714762926101685,
+  "full_utility_mean": 0.0008737295866012573,
+  "full_utility_std": 0.023269165823841597,
+  "spearman_score_full": -0.052419354838709666,
+  "spearman_ridge_full": 0.18951612903225803,
+  "spearman_head_full": 0.9281524926686217,
+  "spearman_tail_full": 0.9545454545454545,
+  "spearman_entropy_full": -0.10923753665689148
+}

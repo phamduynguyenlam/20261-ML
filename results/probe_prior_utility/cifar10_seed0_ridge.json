@@ -1,0 +1,17 @@
+{
+  "dataset": "CIFAR10",
+  "seed": 0,
+  "checkpoint": "results\\adv_pilot_cifar10_advantage20_seed0\\checkpoint.pt",
+  "probe_count": 16,
+  "steps": 3,
+  "step_scale": 1e-05,
+  "probe_stream": 1,
+  "baseline_validation_ce": 2.2082929611206055,
+  "full_utility_mean": -0.002700909972190857,
+  "full_utility_std": 0.02554506361661398,
+  "spearman_score_full": -0.42352941176470593,
+  "spearman_ridge_full": 0.2911764705882353,
+  "spearman_head_full": 0.7941176470588236,
+  "spearman_tail_full": 0.888235294117647,
+  "spearman_entropy_full": 0.25588235294117645
+}
