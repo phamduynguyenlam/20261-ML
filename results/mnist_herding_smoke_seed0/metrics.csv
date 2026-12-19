@@ -1,0 +1,3 @@
+round,labeled,labels_train,labels_val,labels_total,accuracy,acquisition_seconds,train_seconds,evaluate_seconds,epochs,seed,alg,val_ce_before,val_ce_after,reward,feature_seconds,sampling_seconds,policy_update_seconds,batch_nn_distance_mean,batch_nn_distance_median,batch_nn_distance_min,mmd_squared
+0,100,100,0,100,0.430400013923645,0.0,0.38907360000303015,2.3450611000007484,1,0,herding,,,,0.0,0.0,0.0,,,,0.005966636234479602
+1,120,120,0,120,0.40689998865127563,0.06009800001629628,0.050229999993462116,2.4535324000171386,1,0,herding,,,,0.0,0.0,0.0,0.7064499852540059,0.6949709018936552,0.6089477321378651,0.0017260671804088406

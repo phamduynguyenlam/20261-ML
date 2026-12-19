@@ -12,7 +12,7 @@ def main():
     parser.add_argument('--seeds', nargs='+', type=int, default=[0, 1, 2])
     parser.add_argument('--device', choices=['auto', 'cpu', 'cuda'], default='auto')
     parser.add_argument('--algorithms', nargs='+',
-                        choices=['rand', 'entropy', 'coreset', 'badge', 'bald',
+                        choices=['rand', 'entropy', 'coreset', 'badge', 'bald', 'herding',
                                  'acquisition', 'decal', 'decal-no-classifier'],
                         default=['rand', 'entropy', 'coreset', 'badge', 'bald', 'acquisition'])
     parser.add_argument('--model', choices=['mlp', 'lin', 'resnet', 'vgg'], default=None)
@@ -69,10 +69,15 @@ def main():
     parser.add_argument('--ocil-future-rounds', type=int, default=3)
     parser.add_argument('--ocil-history-states', type=int, default=3)
     parser.add_argument('--ocil-observe-per-query', action='store_true')
+    parser.add_argument('--mmd-eval', action='store_true')
+    parser.add_argument('--mmd-dim', type=int, default=256)
+    parser.add_argument('--mmd-bandwidth', type=float, default=7.0)
     parser.add_argument('--path', type=Path, default=Path('data'))
     parser.add_argument('--output', type=Path, default=Path('results'))
     parser.add_argument('--resume', action='store_true')
     args = parser.parse_args()
+    if args.mmd_dim < 2 or not math.isfinite(args.mmd_bandwidth) or args.mmd_bandwidth <= 0:
+        parser.error('Invalid MMD dimension/bandwidth')
     if args.ocil_observe_per_query and (args.ocil_utility != 'sequential-prefix' or
             args.ocil_reference != 'archive' or any(a != 'decal' for a in args.algorithms)):
         parser.error('--ocil-observe-per-query requires DECAL sequential-prefix archive')
@@ -193,9 +198,12 @@ def main():
                        '--ocil-future-rounds', str(args.ocil_future_rounds),
                        '--ocil-history-states', str(args.ocil_history_states),
                        '--ocil-virtual-steps', str(args.ocil_virtual_steps),
+                       '--mmd-dim', str(args.mmd_dim), '--mmd-bandwidth', str(args.mmd_bandwidth),
                        '--path', str(args.path.resolve()), '--output', str(output)]
             if args.ocil_observe_per_query:
                 command.append('--ocil-observe-per-query')
+            if args.mmd_eval or alg == 'herding':
+                command.append('--mmd-eval')
             for flag, value in (
                     ('--ocil-prior', args.ocil_prior),
                     ('--ocil-guidance-power', args.ocil_guidance_power),

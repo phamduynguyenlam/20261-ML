@@ -26,6 +26,14 @@ Dataset được tự động tải về thư mục `data/`. Sử dụng `--devi
 
 ### Theo dõi độ đa dạng của batch
 
+### Chọn mẫu đại diện bằng MMD
+
+`--alg herding` chọn tuần tự ảnh làm giảm MMD của **tập nhãn tích lũy** so với toàn training pool. Representation cố định trong run là vector pixel MNIST chuẩn hóa về [0,1], đưa qua 256 random Fourier features của Gaussian kernel (`--mmd-dim 256 --mmd-bandwidth 7`). Cùng seed và hai tham số này tạo cùng không gian feature cho mọi phương pháp; `--mmd-eval` ghi `mmd_squared` trong `metrics.csv` của Random/Entropy để so tại mỗi ngân sách. Thí nghiệm này kiểm tra mục tiêu fit phân phối ảnh, chưa kết hợp acquisition classifier. Dùng cùng `--trunc`, seed và ngân sách cho các run.
+
+```
+python scripts/run_experiments.py --data MNIST --model mlp --algorithms rand entropy herding --seeds 0 1 2 --nStart 100 --nQuery 20 --nEnd 1000 --trunc 10000 --nEmb 128 --lr 0.001 --dropout 0.5 --max-epochs 50 --mmd-eval --device auto --output results/mnist_mmd_comparison
+```
+
 Khi các run kết thúc ở ngân sách khác nhau, dùng `plot.py --budget 500` để vẽ tới cùng mốc 500 nhãn. Ví dụ: `python plot.py --decal results/mnist_decal_sequential_seed0 results/mnist_decal_sequential --baselines results/overnight --budget 500 --output results/compare_budget500.pdf --no-show`. Tham số `--budget` chỉ cắt biểu đồ ở mốc đã có trong mọi run; nếu một run chưa tới mốc yêu cầu, script báo lỗi.
 
 Mỗi round sau khi chọn mẫu, `metrics.csv` ghi `batch_nn_distance_mean`, `batch_nn_distance_median` và `batch_nn_distance_min` cho DECAL, Random, Entropy và các baseline khác. Mỗi giá trị là khoảng cách Euclid tới ảnh gần nhất **trong cùng batch** trên embedding L2-normalized của classifier trước khi train round mới. Round 0 hoặc batch chỉ có một ảnh ghi giá trị trống. So sánh các cột này ở cùng round, seed, model và ngân sách; giá trị nhỏ cho thấy batch có các embedding gần nhau, chưa tự chứng minh ảnh trùng nội dung hay accuracy kém. Các giá trị cũng có trong `acquisition_history.json` của DECAL.

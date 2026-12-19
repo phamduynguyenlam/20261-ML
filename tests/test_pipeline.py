@@ -26,6 +26,18 @@ torch.set_num_threads(1)
 
 
 class PipelineTests(unittest.TestCase):
+    def test_herding_and_baselines_share_fixed_mmd_metric(self):
+        opts = ['--nEnd', '10', '--rounds', '1', '--mmd-eval',
+                '--mmd-dim', '16', '--mmd-bandwidth', '2']
+        initial = None
+        for alg in ('herding', 'rand', 'entropy'):
+            saved, _ = self.execute(f'mmd-{alg}', alg, opts)
+            self.assertEqual(saved['history'][-1]['labels_total'], 10)
+            self.assertGreaterEqual(saved['history'][-1]['mmd_squared'], 0)
+            if initial is None:
+                initial = saved['history'][0]['mmd_squared']
+            self.assertAlmostEqual(saved['history'][0]['mmd_squared'], initial)
+
     def test_per_query_oracle_context_privacy_and_resume(self):
         from query_strategies.conditional_improvement import ConditionalImprovementStrategy
         common = ['--nEnd', '14', '--ocil-utility', 'sequential-prefix',

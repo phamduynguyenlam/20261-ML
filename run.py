@@ -15,6 +15,7 @@ from torchvision import transforms
 from sklearn.preprocessing import LabelEncoder
 
 from acquisition_policy import AcquisitionPolicy
+from distribution_fit import pool_features, mmd_squared
 from batch_diversity import batch_diversity_metrics
 from dataset import get_dataset, get_handler
 from models import MLP, LinearModel
@@ -29,6 +30,7 @@ from query_strategies import (RandomSampling, BadgeSampling, BaselineSampling,
 from query_strategies.neural_acquisition import NeuralAcquisitionStrategy
 from query_strategies.conditional_improvement import ConditionalImprovementStrategy
 from query_strategies.decal_no_classifier import DecalNoClassifierStrategy
+from query_strategies.mmd_herding import MMDHerding
 
 
 def main(argv=None):
@@ -36,7 +38,7 @@ def main(argv=None):
     parser.add_argument('--alg', help='acquisition algorithm', default='rand',
                         choices=['rand', 'entropy', 'coreset', 'badge', 'bald',
                                  'conf', 'marg', 'bait', 'baseline', 'albl', 'acquisition',
-                                 'decal', 'decal-no-classifier'])
+                                 'decal', 'decal-no-classifier', 'herding'])
     parser.add_argument('--did', help='openML dataset index, if any', type=int, default=0)
     parser.add_argument('--lr', help='learning rate', type=float, default=1e-4)
     parser.add_argument('--model', choices=['mlp', 'resnet', 'vgg', 'lin'], default='mlp')
@@ -102,6 +104,9 @@ def main(argv=None):
     parser.add_argument('--ocil-future-rounds', type=int, default=3)
     parser.add_argument('--ocil-history-states', type=int, default=3)
     parser.add_argument('--ocil-observe-per-query', action='store_true')
+    parser.add_argument('--mmd-eval', action='store_true', help='log fixed-feature MMD for this run')
+    parser.add_argument('--mmd-dim', type=int, default=256)
+    parser.add_argument('--mmd-bandwidth', type=float, default=7.0)
     opts = parser.parse_args(argv)
     if opts.alg == 'decal-no-classifier' and opts.ocil_objective != 'classification':
         parser.error('DECAL w/o Classifier has no acquisition objective')
@@ -195,6 +200,10 @@ def main(argv=None):
     if opts.ocil_virtual_steps < 1 or (opts.ocil_virtual_steps > 1 and
             opts.alg == 'decal' and opts.ocil_utility != 'sequential-prefix'):
         parser.error('Multiple virtual steps require DECAL sequential-prefix')
+    if (opts.alg == 'herding' or opts.mmd_eval) and (opts.did > 0 or opts.data != 'MNIST'):
+        parser.error('Fixed-feature MMD experiment currently requires MNIST')
+    if opts.mmd_dim < 2 or not math.isfinite(opts.mmd_bandwidth) or opts.mmd_bandwidth <= 0:
+        parser.error('Invalid MMD dimension/bandwidth')
     if opts.ocil_reference == 'future' and (opts.alg != 'decal' or opts.ocil_utility != 'sequential-prefix'):
         parser.error('Future reference requires --alg decal --ocil-utility sequential-prefix')
     if opts.ocil_reference == 'historical-cross' and (opts.alg != 'decal' or opts.ocil_utility != 'sequential-prefix'):
@@ -426,10 +435,16 @@ def main(argv=None):
         X_pool = X_pool.numpy()
     if type(X_tr[0]) is not np.ndarray:
         X_tr = X_tr.numpy()
+    mmd_features = (pool_features(X_pool, opts.seed, opts.mmd_dim, opts.mmd_bandwidth)
+                    if opts.alg == 'herding' or opts.mmd_eval else None)
+    if mmd_features is not None:
+        args['mmd_features'] = mmd_features
 
     # set up the specified sampler
     if opts.alg == 'rand': # random sampling
         strategy = RandomSampling(X_pool, Y_pool, idxs_lb, net, handler, args)
+    elif opts.alg == 'herding':
+        strategy = MMDHerding(X_pool, Y_pool, idxs_lb, net, handler, args)
     elif opts.alg == 'bald':
         strategy = BALDDropout(X_pool, Y_pool, idxs_lb, net, handler, args, n_drop=opts.n_drop)
     elif opts.alg == 'bait': # bait sampling
@@ -694,6 +709,8 @@ def main(argv=None):
                             val_ce_after=val_ce_after, reward=reward, feature_seconds=feature_seconds,
                             sampling_seconds=sampling_seconds, policy_update_seconds=policy_update_seconds,
                             **diversity_metrics))
+        if mmd_features is not None:
+            history[-1]['mmd_squared'] = mmd_squared(mmd_features, idxs_lb)
         if update_metrics is not None:
             for key in ('ppo_epochs_completed', 'ppo_loss', 'ratio_mean', 'ratio_min',
                         'ratio_max', 'clip_fraction', 'conditional_kl',
